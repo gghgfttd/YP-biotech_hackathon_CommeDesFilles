@@ -1,4 +1,5 @@
-"""Scoring for the IRES benchmark, implemented exactly as data/raw/scoring_leaflet.pdf.
+"""Scoring for the IRES benchmark, implemented exactly as the official scoring
+leaflet from the organisers (tracked in this repo as data/raw/scoring_leaflet.pdf).
 
 All four blocks operate on log2 activities. The leaflet submits ratios r_hat and
 scores log2(r_hat); working in log2 directly is equivalent (block 1 ranks by a
@@ -17,8 +18,22 @@ from scipy.stats import spearmanr
 from sklearn.metrics import average_precision_score
 
 from src.config import CELL_TYPES
+from src.cv import _check_index_match
 
-# --- constants: defined once here, mirroring eval_scripts/scoring.py ---------
+# --- constants ---------------------------------------------------------------
+# Taken from the official scoring leaflet of the organisers (Winter Omics
+# Hackathon, IRES for circRNA; Yuria-Pharm), "Constants" section, quoted verbatim:
+#
+#     R_lo = (1/ln2) * sqrt(ln(1 + (0.15/sqrt(3))^2)) = 0.1247
+#
+#     cell type   submission column   R_hi_c    kappa_c
+#     mtubes      rel_mtubes          0.4911    0.8518
+#     tcell       rel_tcell           0.6976    1.0658
+#     hepa        rel_hepa            0.3858    0.6422
+#
+# kappa_c reproduces exactly as the mean log2 activity of the training actives,
+# which is how the leaflet defines it. R_hi_c is a benchmark quantity and is not
+# recomputable from the training split.
 
 # assay floor: 15 % RSD over n = 3 replicates, expressed as a log2 standard
 # deviation. The same for every cell type.
@@ -50,9 +65,21 @@ def clip01(x: float) -> float:
     return float(min(max(x, 0.0), 1.0))
 
 
-def _spearman(a: np.ndarray, b: np.ndarray) -> float:
-    """Spearman rho, returning NaN when it is undefined (< 3 points or no variance)."""
-    if len(a) < 3 or np.ptp(a) == 0 or np.ptp(b) == 0:
+# Spearman on a handful of points is noise, not signal: with n < 10 a single
+# swapped pair moves rho by ~0.1 and the value reads as though it meant something.
+# Below this count the correlation is reported as NaN and, via clip01, scores 0.
+MIN_SPEARMAN_N = 10
+
+
+def _spearman(a: np.ndarray, b: np.ndarray, min_n: int = MIN_SPEARMAN_N) -> float:
+    """Spearman rho, or NaN where it is undefined or too small to be meaningful.
+
+    Returns NaN when there are fewer than `min_n` points, or when either side is
+    constant (rho is undefined without variance). clip01() maps that NaN to 0.0,
+    so an untrustworthy correlation never earns points; the reports print the
+    NaN itself rather than a misleading number.
+    """
+    if len(a) < min_n or np.ptp(a) == 0 or np.ptp(b) == 0:
         return np.nan
     return float(spearmanr(a, b).statistic)
 
@@ -193,9 +220,15 @@ def score_by_family(y_true, y_pred, family: pd.Series, target_family: str = "Pic
     activity, so a single pooled number hides which regime the model is fitting.
     `family` is used to slice the evaluation only -- never as a model feature.
     """
-    fam = pd.Series(family).reset_index(drop=True)
-    yt = pd.DataFrame(y_true).reset_index(drop=True)
-    yp = pd.DataFrame(y_pred).reset_index(drop=True)
+    fam_in = pd.Series(family)
+    yt_in = pd.DataFrame(y_true)
+    yp_in = pd.DataFrame(y_pred)
+    _check_index_match("y_true", yt_in, "y_pred", yp_in)
+    _check_index_match("y_true", yt_in, "family", fam_in)
+
+    fam = fam_in.reset_index(drop=True)
+    yt = yt_in.reset_index(drop=True)
+    yp = yp_in.reset_index(drop=True)
 
     inside = (fam == target_family).to_numpy()
     out = {

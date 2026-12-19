@@ -116,7 +116,12 @@ def print_fold_table(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def check_feature_frame(features_df: pd.DataFrame) -> None:
-    """Fail loudly if a leaky column reached the feature matrix."""
+    """Fail loudly if the feature matrix is unusable.
+
+    Rejects leaky columns, non-numeric columns, and NaN/inf values. A silent NaN
+    would propagate into the fitted model; an inf would make most estimators
+    raise far from the real cause. Both are reported with the offending columns.
+    """
     bad = sorted(set(features_df.columns) & LEAKY_COLS)
     if bad:
         raise ValueError(f"leaky columns in features_df: {bad}")
@@ -125,9 +130,50 @@ def check_feature_frame(features_df: pd.DataFrame) -> None:
     if non_numeric:
         raise ValueError(f"non-numeric feature columns: {non_numeric}")
 
+    nan_counts = features_df.isna().sum()
+    nan_cols = {c: int(n) for c, n in nan_counts.items() if n > 0}
+    if nan_cols:
+        raise ValueError(
+            f"NaN values in features_df, column -> count: {nan_cols}. "
+            "Impute or drop them before cross_validate."
+        )
+
+    numeric = features_df.to_numpy(dtype=float)
+    inf_per_col = np.isinf(numeric).sum(axis=0)
+    inf_cols = {c: int(n) for c, n in zip(features_df.columns, inf_per_col) if n > 0}
+    if inf_cols:
+        raise ValueError(
+            f"infinite values in features_df, column -> count: {inf_cols}. "
+            "Check for divide-by-zero or log of zero in the feature code."
+        )
+
+
+def _check_index_match(name_a: str, a, name_b: str, b) -> None:
+    """Both objects must share an identical index, not merely the same length.
+
+    Features are consumed positionally, so a length-only check would silently
+    pair row i of one frame with a different row i of the other after any
+    reindex, sort or filter.
+    """
+    ia, ib = pd.Index(a.index), pd.Index(b.index)
+    if len(ia) != len(ib):
+        raise ValueError(
+            f"{name_a} has {len(ia)} rows, {name_b} has {len(ib)}; "
+            "they must be aligned row for row."
+        )
+    if not ia.equals(ib):
+        diff = int((ia != ib).sum()) if len(ia) == len(ib) else len(ia)
+        first = next((j for j, (x, y) in enumerate(zip(ia, ib)) if x != y), None)
+        raise ValueError(
+            f"{name_a} and {name_b} have the same length but different indexes "
+            f"({diff} position(s) differ, first at position {first}: "
+            f"{ia[first]!r} vs {ib[first]!r}). Call .reset_index(drop=True) on "
+            "both, or reindex one to match the other."
+        )
+
 
 def cross_validate(model_factory, features_df: pd.DataFrame, df: pd.DataFrame,
-                   targets=None, verbose: bool = True) -> pd.DataFrame:
+                   targets=None, row_mask=None, verbose: bool = True) -> pd.DataFrame:
     """Out-of-fold predictions for every row and every target.
 
     model_factory() must return a fresh unfitted estimator with .fit(X, y) and
@@ -135,14 +181,53 @@ def cross_validate(model_factory, features_df: pd.DataFrame, df: pd.DataFrame,
     folds. Rows whose target is NaN are skipped for that target, both when
     fitting and when predicting -- the OOF value stays NaN.
 
+    row_mask: optional {target: boolean array or Series of len(df)}. Where given,
+    the training set for that target is further restricted to rows the mask marks
+    True, on top of "target is not NaN" and "not in this fold". The mask is NOT
+    applied on the validation side: every row of the held-out fold is still
+    predicted, so the out-of-fold frame stays comparable across configurations.
+    Targets absent from the dict, and row_mask=None, keep the default behaviour.
+
     Returns a DataFrame indexed like `df`, with one column per target.
     """
     targets = list(targets) if targets is not None else list(TARGETS)
     if "fold" not in df.columns:
         raise ValueError("df has no `fold` column -- call make_folds(df) first")
-    if len(features_df) != len(df):
-        raise ValueError(f"features_df has {len(features_df)} rows, df has {len(df)}")
+    _check_index_match("features_df", features_df, "df", df)
     check_feature_frame(features_df)
+
+    masks: dict[str, np.ndarray] = {}
+    if row_mask is not None:
+        if not isinstance(row_mask, dict):
+            raise ValueError(
+                f"row_mask must be a dict {{target: boolean mask}}, got {type(row_mask).__name__}"
+            )
+        unknown = sorted(set(row_mask) - set(targets))
+        if unknown:
+            raise ValueError(
+                f"row_mask has entries for targets not being fitted: {unknown}; "
+                f"targets are {targets}"
+            )
+        for tgt, m in row_mask.items():
+            if isinstance(m, pd.Series):
+                if not pd.Index(m.index).equals(pd.Index(df.index)):
+                    raise ValueError(
+                        f"row_mask[{tgt!r}] has an index that does not match df; "
+                        "align it to df (e.g. both .reset_index(drop=True))."
+                    )
+                arr = m.to_numpy()
+            else:
+                arr = np.asarray(m)
+            if arr.ndim != 1 or len(arr) != len(df):
+                raise ValueError(
+                    f"row_mask[{tgt!r}] has shape {arr.shape}, expected a 1-D mask "
+                    f"of length {len(df)} (len(df))."
+                )
+            if arr.dtype != bool:
+                raise ValueError(
+                    f"row_mask[{tgt!r}] has dtype {arr.dtype}, expected bool."
+                )
+            masks[tgt] = arr
 
     X = features_df.to_numpy(dtype=float)
     oof = pd.DataFrame(np.nan, index=df.index, columns=targets, dtype=float)
@@ -151,21 +236,28 @@ def cross_validate(model_factory, features_df: pd.DataFrame, df: pd.DataFrame,
     for target in targets:
         y_all = df[target].to_numpy(dtype=float)
         has_y = np.isfinite(y_all)
+        mask_arr = masks.get(target)
+        n_train_total = 0
         for k in folds:
             is_test = (df["fold"] == k).to_numpy()
             train_mask = (~is_test) & has_y      # NaN targets never used for fitting
+            if mask_arr is not None:
+                train_mask = train_mask & mask_arr   # row_mask narrows TRAIN only
             test_mask = is_test & has_y          # NaN targets never scored
 
             if train_mask.sum() == 0 or test_mask.sum() == 0:
                 continue
+            n_train_total += int(train_mask.sum())
             model = model_factory()
             model.fit(X[train_mask], y_all[train_mask])
             oof.loc[test_mask, target] = model.predict(X[test_mask])
 
         if verbose:
             n = int(oof[target].notna().sum())
+            extra = (f", train rows {n_train_total} after row_mask"
+                     if mask_arr is not None else "")
             print(f"  {target:12} out-of-fold predictions: {n}/{len(df)} "
-                  f"({int(has_y.sum())} measured)")
+                  f"({int(has_y.sum())} measured){extra}")
     return oof
 
 
