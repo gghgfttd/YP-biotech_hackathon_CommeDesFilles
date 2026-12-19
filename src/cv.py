@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.pipeline import Pipeline
 
 from src.config import (
     ACTIVE_COLS,
@@ -222,8 +223,30 @@ def check_feature_frame(features_df: pd.DataFrame) -> None:
         )
 
 
+def _fit(model, X, y, weight=None):
+    """model.fit(X, y), passing sample weights through a Pipeline if there is one.
+
+    A bare estimator takes `sample_weight=`; a Pipeline routes fit parameters to
+    its steps by name, so the weight has to be addressed to the final step.
+    """
+    if weight is None:
+        return model.fit(X, y)
+    if isinstance(model, Pipeline):
+        last = model.steps[-1][0]
+        return model.fit(X, y, **{f"{last}__sample_weight": weight})
+    try:
+        return model.fit(X, y, sample_weight=weight)
+    except TypeError as exc:
+        raise TypeError(
+            f"{type(model).__name__}.fit() does not accept sample_weight, but "
+            "cross_validate was given weights. Use an estimator that supports "
+            "weighting, or drop the sample_weight argument."
+        ) from exc
+
+
 def cross_validate(model_factory, features_df: pd.DataFrame, df: pd.DataFrame,
-                   targets=None, row_mask=None, verbose: bool = True) -> pd.DataFrame:
+                   targets=None, row_mask=None, sample_weight=None,
+                   verbose: bool = True) -> pd.DataFrame:
     """Out-of-fold predictions for every row and every target.
 
     model_factory() must return a fresh unfitted estimator with .fit(X, y) and
@@ -237,6 +260,14 @@ def cross_validate(model_factory, features_df: pd.DataFrame, df: pd.DataFrame,
     applied on the validation side: every row of the held-out fold is still
     predicted, so the out-of-fold frame stays comparable across configurations.
     Targets absent from the dict, and row_mask=None, keep the default behaviour.
+
+    sample_weight: optional {target: array or Series of len(df)} of per-row
+    weights, aligned by guid like everything else. Only the TRAINING slice of
+    each fold is weighted -- the held-out fold is predicted and scored unweighted,
+    because the leaflet weights no sequence above another. Weighting the
+    validation side would move the score without the model having improved.
+    Weights must be finite and non-negative. sample_weight=None fits exactly as
+    before, so every result recorded without it is reproduced bit for bit.
 
     `features_df` is aligned to `df` BY GUID: the same guids in a different
     order are realigned silently, a different set of guids raises ValueError.
@@ -283,6 +314,43 @@ def cross_validate(model_factory, features_df: pd.DataFrame, df: pd.DataFrame,
                 )
             masks[tgt] = arr
 
+    weights: dict[str, np.ndarray] = {}
+    if sample_weight is not None:
+        if not isinstance(sample_weight, dict):
+            raise ValueError(
+                "sample_weight must be a dict {target: weights}, got "
+                f"{type(sample_weight).__name__}"
+            )
+        unknown = sorted(set(sample_weight) - set(targets))
+        if unknown:
+            raise ValueError(
+                f"sample_weight has entries for targets not being fitted: {unknown}; "
+                f"targets are {targets}"
+            )
+        for tgt, w in sample_weight.items():
+            if isinstance(w, pd.Series):
+                # aligned by guid, so a reordered weight vector is accepted
+                arr = align_to_index(w, df.index, f"sample_weight[{tgt!r}]",
+                                     ref_name="df").to_numpy(dtype=float)
+            else:
+                arr = np.asarray(w, dtype=float)
+            if arr.ndim != 1 or len(arr) != len(df):
+                raise ValueError(
+                    f"sample_weight[{tgt!r}] has shape {arr.shape}, expected a 1-D "
+                    f"vector of length {len(df)} (len(df))."
+                )
+            if not np.isfinite(arr).all():
+                raise ValueError(
+                    f"sample_weight[{tgt!r}] has "
+                    f"{int((~np.isfinite(arr)).sum())} non-finite value(s)."
+                )
+            if (arr < 0).any():
+                raise ValueError(
+                    f"sample_weight[{tgt!r}] has {int((arr < 0).sum())} negative "
+                    "value(s); weights must be non-negative."
+                )
+            weights[tgt] = arr
+
     X = features_df.to_numpy(dtype=float)
     oof = pd.DataFrame(np.nan, index=df.index, columns=targets, dtype=float)
     folds = np.sort(df["fold"].unique())
@@ -291,6 +359,7 @@ def cross_validate(model_factory, features_df: pd.DataFrame, df: pd.DataFrame,
         y_all = df[target].to_numpy(dtype=float)
         has_y = np.isfinite(y_all)
         mask_arr = masks.get(target)
+        weight_arr = weights.get(target)
         n_train_total = 0
         for k in folds:
             is_test = (df["fold"] == k).to_numpy()
@@ -303,13 +372,19 @@ def cross_validate(model_factory, features_df: pd.DataFrame, df: pd.DataFrame,
                 continue
             n_train_total += int(train_mask.sum())
             model = model_factory()
-            model.fit(X[train_mask], y_all[train_mask])
+            # weights apply to the TRAINING slice only; the held-out fold is
+            # predicted and scored unweighted
+            _fit(model, X[train_mask], y_all[train_mask],
+                 None if weight_arr is None else weight_arr[train_mask])
             oof.loc[test_mask, target] = model.predict(X[test_mask])
 
         if verbose:
             n = int(oof[target].notna().sum())
             extra = (f", train rows {n_train_total} after row_mask"
                      if mask_arr is not None else "")
+            if weight_arr is not None:
+                extra += (f", weights in [{weight_arr.min():.3g}, "
+                          f"{weight_arr.max():.3g}]")
             print(f"  {target:12} out-of-fold predictions: {n}/{len(df)} "
                   f"({int(has_y.sum())} measured){extra}")
     return oof

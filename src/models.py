@@ -82,6 +82,34 @@ def make_ridge(**overrides):
     return factory
 
 
+def active_weights(df: pd.DataFrame, w: float, targets=None,
+                   threshold: float = 0.0) -> dict:
+    """Per-target training weights: `w` for the true actives, 1.0 for the rest.
+
+    "Active" is the leaflet's own definition, the one blocks 2 and 3 use and the
+    one 03_actives.ipynb measured on: log2 activity strictly above `threshold`,
+    read from the MEASURED value, never from a prediction. It is computed per
+    cell type, so a sequence can be weighted up for hepa and not for mtubes.
+
+    Rows whose target is NaN get 1.0 as a placeholder; cross_validate drops them
+    from the fit anyway, so the value is never used.
+
+    Returns {target: Series indexed by guid}, which cross_validate aligns by guid.
+    """
+    if w <= 0:
+        raise ValueError(f"w must be positive, got {w}")
+    targets = list(targets) if targets is not None else list(TARGETS)
+
+    out = {}
+    for target in targets:
+        y = df[target]
+        is_active = (y > threshold).fillna(False)
+        out[target] = pd.Series(
+            np.where(is_active, float(w), 1.0), index=df.index, name=target, dtype=float
+        )
+    return out
+
+
 def _factory_description(model_factory) -> tuple[str, dict]:
     """(model name, parameter dict) for a factory, falling back gracefully."""
     name = getattr(model_factory, "model_name", None)
@@ -155,6 +183,8 @@ def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
                    seed: int = RANDOM_STATE,
                    save_predictions: bool = True,
                    oof_dir: Path | None = None,
+                   sample_weight=None,
+                   extra: dict | None = None,
                    verbose: bool = True) -> dict:
     """Cross-validate, score, record one row in experiments.csv, return the result.
 
@@ -168,6 +198,11 @@ def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
     run_repeated). Out-of-fold predictions are written to
     data/processed/oof/{name}_seed{seed}.csv unless save_predictions=False.
 
+    `sample_weight` is handed straight to cross_validate, which applies it to
+    the training slice of each fold only; see active_weights(). `extra` is a
+    dict of plain values written into the CSV row (for instance {"w_active": 3}),
+    so a configuration knob is recorded next to the score it produced.
+
     The CSV is APPENDED to, never overwritten, so experiments accumulate.
     """
     targets = list(targets) if targets is not None else list(TARGETS)
@@ -178,7 +213,8 @@ def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
         print(f"[{name}] {model_name}  targets={targets}  features={features_df.shape[1]}")
 
     t0 = time.perf_counter()
-    oof = cross_validate(model_factory, features_df, df, targets=targets, verbose=verbose)
+    oof = cross_validate(model_factory, features_df, df, targets=targets,
+                         sample_weight=sample_weight, verbose=verbose)
     seconds = time.perf_counter() - t0
 
     oof_full = _pad_to_all_targets(oof)
@@ -198,6 +234,7 @@ def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "model": model_name,
         "params": json.dumps(params, default=str, sort_keys=True),
+        **(dict(extra) if extra else {}),
         "targets": ",".join(targets),
         "n_targets": len(targets),
         "partial": partial,
@@ -254,6 +291,8 @@ def run_repeated(name: str, model_factory, features_df: pd.DataFrame,
                  experiments_csv: Path | None = None,
                  oof_dir: Path | None = None,
                  folds_dir: Path | None = None,
+                 sample_weight=None,
+                 extra: dict | None = None,
                  verbose: bool = True) -> dict:
     """Repeat the whole cross-validation under several fold seeds.
 
@@ -270,6 +309,10 @@ def run_repeated(name: str, model_factory, features_df: pd.DataFrame,
     None to use the project's data/processed. It is needed whenever `df` is not
     the project's training table, since the committed folds.csv covers only
     those guids.
+
+    `sample_weight` and `extra` are passed through to run_experiment unchanged.
+    Weights depend on the measured targets, not on the fold draw, so the same
+    weight vector is correct for every seed.
 
     Returns {"per_seed": [...], "mean": {...}, "std": {...}, "summary": DataFrame}.
     """
@@ -290,7 +333,7 @@ def run_repeated(name: str, model_factory, features_df: pd.DataFrame,
         res = run_experiment(
             name, model_factory, features_df, df_seed, targets=targets,
             experiments_csv=experiments_csv, seed=seed, oof_dir=oof_dir,
-            verbose=verbose,
+            sample_weight=sample_weight, extra=extra, verbose=verbose,
         )
         per_seed.append(res)
         if verbose:
@@ -308,6 +351,7 @@ def run_repeated(name: str, model_factory, features_df: pd.DataFrame,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "model": first["model"],
         "params": first["params"],
+        **(dict(extra) if extra else {}),
         "targets": ",".join(targets),
         "n_targets": len(targets),
         "partial": first["partial"],

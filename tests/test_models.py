@@ -184,3 +184,107 @@ if __name__ == "__main__":
         print(f"{fn.__name__} ...")
         fn()
     print(f"\nall {len(tests)} tests passed")
+
+
+# ------------------------------------------------------------ sample weights
+
+def test_active_weights_follow_the_leaflet_definition():
+    """w on measured log2 > 0, 1.0 everywhere else, computed per cell type."""
+    from src.models import active_weights
+
+    df = make_synthetic(seed=5)
+    w = active_weights(df, 3.0)
+
+    assert set(w) == set(TARGETS)
+    for target in TARGETS:
+        series = w[target]
+        assert series.index.equals(df.index)
+        active = (df[target] > 0).fillna(False)
+        assert set(series.unique()) <= {1.0, 3.0}
+        assert (series[active] == 3.0).all()
+        assert (series[~active] == 1.0).all()
+        # a NaN target is never "active" and never carries the raised weight
+        unmeasured = df[target].isna()
+        if unmeasured.any():
+            assert (series[unmeasured] == 1.0).all()
+
+    # the three cell types disagree about which rows are active
+    pairs = [(a, b) for a in TARGETS for b in TARGETS if a < b]
+    assert any(not w[a].equals(w[b]) for a, b in pairs)
+    print("  ok: active_weights marks exactly the measured actives, per cell type")
+
+
+def test_active_weights_rejects_non_positive_w():
+    from src.models import active_weights
+
+    df = make_synthetic(seed=5)
+    for bad in (0.0, -2.0):
+        try:
+            active_weights(df, bad)
+        except ValueError as e:
+            assert "positive" in str(e)
+        else:
+            raise AssertionError(f"w={bad} was accepted")
+    print("  ok: w <= 0 rejected")
+
+
+def test_w_equal_one_reproduces_the_unweighted_fit():
+    """All-ones weights must not move a single prediction."""
+    from sklearn.ensemble import HistGradientBoostingRegressor
+
+    from src.cv import cross_validate
+    from src.models import active_weights
+
+    df = make_synthetic(seed=2)
+    with tempfile.TemporaryDirectory() as tmp:
+        folded = make_folds(df, folds_csv=Path(tmp) / "folds.csv")
+    rng = np.random.default_rng(0)
+    feats = pd.DataFrame(
+        {f"f{j}": rng.normal(size=len(folded)) for j in range(6)}, index=folded.index
+    )
+
+    def factory():
+        return HistGradientBoostingRegressor(max_iter=12, random_state=0,
+                                             early_stopping=False)
+
+    plain = cross_validate(factory, feats, folded, targets=TARGETS, verbose=False)
+    ones = cross_validate(factory, feats, folded, targets=TARGETS,
+                          sample_weight=active_weights(folded, 1.0), verbose=False)
+    pd.testing.assert_frame_equal(plain, ones)
+    print("  ok: w = 1 reproduces the unweighted out-of-fold predictions exactly")
+
+
+def test_run_experiment_records_the_extra_column():
+    """`extra` must land in experiments.csv next to the score it produced."""
+    from src.models import active_weights
+
+    class WeightedMean:
+        """Weighted mean of the training fold; accepts sample_weight."""
+
+        def fit(self, X, y, sample_weight=None):
+            self.value_ = float(np.average(y, weights=sample_weight))
+            return self
+
+        def predict(self, X):
+            return np.full(len(X), self.value_, dtype=float)
+
+    df = make_synthetic(seed=3)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        folded = make_folds(df, folds_csv=tmp / "folds.csv")
+        feats = pd.DataFrame({"f0": np.zeros(len(folded))}, index=folded.index)
+        csv = tmp / "experiments.csv"
+
+        run_experiment("weighted", WeightedMean, feats, folded,
+                       experiments_csv=csv, oof_dir=tmp / "oof",
+                       sample_weight=active_weights(folded, 4.0),
+                       extra={"w_active": 4.0}, verbose=False)
+        run_experiment("control", MedianBaseline, feats, folded,
+                       experiments_csv=csv, oof_dir=tmp / "oof",
+                       extra={"w_active": 1.0}, verbose=False)
+
+        table = pd.read_csv(csv)
+        assert "w_active" in table.columns
+        assert list(table["w_active"]) == [4.0, 1.0]
+        assert list(table["name"]) == ["weighted", "control"]
+    print("  ok: the w column is recorded in experiments.csv")

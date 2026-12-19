@@ -343,3 +343,128 @@ if __name__ == "__main__":
         print(f"{fn.__name__} ...")
         fn()
     print(f"\nall {len(tests)} tests passed")
+
+
+# --- sample weights -----------------------------------------------------------
+
+def _weight_recorder():
+    """An estimator that remembers the weights it was fitted with."""
+    seen = []
+
+    class Recorder:
+        def fit(self, X, y, sample_weight=None):
+            seen.append(None if sample_weight is None else np.asarray(sample_weight).copy())
+            self.value_ = float(np.mean(y))
+            return self
+
+        def predict(self, X):
+            return np.full(len(X), self.value_, dtype=float)
+
+    return Recorder, seen
+
+
+def test_sample_weight_reaches_only_the_training_slice():
+    """Each fold's weight vector must be the training rows' weights, never the fold's."""
+    out = _folded()
+    feats = _feats(out.index)
+    target = "log2_mtubes"
+
+    w = pd.Series(np.arange(len(out), dtype=float) + 1.0, index=out.index)
+    Recorder, seen = _weight_recorder()
+    cross_validate(Recorder, feats, out, targets=[target],
+                   sample_weight={target: w}, verbose=False)
+
+    n_folds = out["fold"].nunique()
+    assert len(seen) == n_folds
+    for k, got in zip(np.sort(out["fold"].unique()), seen):
+        expected = w[(out["fold"] != k) & out[target].notna()].to_numpy()
+        assert got is not None
+        assert len(got) == len(expected)
+        np.testing.assert_allclose(np.sort(got), np.sort(expected))
+        # the held-out fold's weights are nowhere in what fit() saw
+        held_out = set(w[out["fold"] == k].to_numpy())
+        assert not (set(got) & held_out - set(expected))
+
+
+def test_sample_weight_is_aligned_by_guid_not_position():
+    out = _folded()
+    feats = _feats(out.index)
+    target = "log2_mtubes"
+    w = pd.Series(np.arange(len(out), dtype=float) + 1.0, index=out.index)
+
+    Recorder, seen_a = _weight_recorder()
+    cross_validate(Recorder, feats, out, targets=[target],
+                   sample_weight={target: w}, verbose=False)
+    Recorder2, seen_b = _weight_recorder()
+    cross_validate(Recorder2, feats, out, targets=[target],
+                   sample_weight={target: w.sample(frac=1.0, random_state=0)},
+                   verbose=False)
+
+    for a, b in zip(seen_a, seen_b):
+        np.testing.assert_allclose(a, b)
+
+
+def test_no_sample_weight_fits_exactly_as_before():
+    """The default path must be untouched: fit() sees sample_weight=None."""
+    out = _folded()
+    feats = _feats(out.index)
+    Recorder, seen = _weight_recorder()
+    cross_validate(Recorder, feats, out, targets=["log2_mtubes"], verbose=False)
+    assert seen and all(s is None for s in seen)
+
+
+def test_bad_sample_weight_is_rejected():
+    out = _folded()
+    feats = _feats(out.index)
+    target = "log2_mtubes"
+    good = np.ones(len(out))
+
+    for bad, needle in [
+        (np.ones(len(out) - 1), "shape"),
+        (np.where(np.arange(len(out)) == 0, np.nan, 1.0), "non-finite"),
+        (np.where(np.arange(len(out)) == 0, -1.0, 1.0), "negative"),
+    ]:
+        try:
+            cross_validate(MedianBaseline, feats, out, targets=[target],
+                           sample_weight={target: bad}, verbose=False)
+        except ValueError as e:
+            assert needle in str(e), f"{needle!r} not in {e}"
+        else:
+            raise AssertionError(f"{needle}: no error raised")
+
+    try:
+        cross_validate(MedianBaseline, feats, out, targets=[target],
+                       sample_weight={"log2_nonexistent": good}, verbose=False)
+    except ValueError as e:
+        assert "not being fitted" in str(e)
+    else:
+        raise AssertionError("unknown target: no error raised")
+
+    try:
+        cross_validate(MedianBaseline, feats, out, targets=[target],
+                       sample_weight=good, verbose=False)
+    except ValueError as e:
+        assert "must be a dict" in str(e)
+    else:
+        raise AssertionError("non-dict: no error raised")
+
+
+def test_estimator_without_sample_weight_gives_a_clear_error():
+    out = _folded()
+    feats = _feats(out.index)
+    target = "log2_mtubes"
+
+    class NoWeights:
+        def fit(self, X, y):
+            return self
+
+        def predict(self, X):
+            return np.zeros(len(X))
+
+    try:
+        cross_validate(NoWeights, feats, out, targets=[target],
+                       sample_weight={target: np.ones(len(out))}, verbose=False)
+    except TypeError as e:
+        assert "does not accept sample_weight" in str(e)
+    else:
+        raise AssertionError("no TypeError raised")
