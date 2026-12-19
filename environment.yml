@@ -25,5 +25,6 @@ dependencies:
       - pandas==3.1.2
       - scipy==1.18.1          # spearmanr, mannwhitneyu
       - matplotlib==3.11.2
+      - scikit-learn==1.10.0   # StratifiedGroupKFold, average_precision_score
       # notebook runtime (pulls in jupyter-server, ipykernel, nbformat, nbclient)
       - notebook==7.7.0
