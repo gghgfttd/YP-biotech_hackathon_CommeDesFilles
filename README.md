@@ -101,10 +101,16 @@ hepa      rel_hepa            0.3858    0.6422
 │   ├── cv.py             # load_train, фолди, cross_validate, бейзлайни
 │   ├── metrics.py        # скоринг за leaflet
 │   ├── utils.py          # вирівнювання таблиць за guid
-│   └── features.py       # довжина, GC, k-мери, one-hot, структура (RNAfold)
+│   ├── features.py       # FEATURE_GROUPS, build_features, реекспорт усіх груп
+│   ├── feat_common.py    # алфавіт, кодування, вікна, склад
+│   ├── feat_kmer.py      # kmer: length, gc, k{k}_*, one-hot
+│   ├── feat_pos.py       # pos:    позиційний склад по вікнах
+│   ├── feat_motif.py     # motif:  полі-C, полі-піримідиновий тракт, Yn-Xm-AUG
+│   └── feat_struct.py    # struct: профіль структури по вікнах (RNAfold)
 ├── tests/
 │   ├── test_cv.py
-│   └── test_metrics.py
+│   ├── test_metrics.py
+│   └── test_features.py
 └── environment.yml
 ```
 
@@ -152,7 +158,7 @@ python -m venv .venv
 ```python
 from src.config import TARGETS
 from src.cv import load_train, make_folds, print_fold_table, cross_validate, MedianBaseline
-from src.features import features
+from src.features import features, build_features
 from src.metrics import score, format_score
 
 df = load_train()            # читає TRAIN_TSV, перевіряє унікальність guid, set_index("guid")
@@ -160,12 +166,43 @@ df = make_folds(df)          # пише data/processed/folds.csv перший р
 print_fold_table(df)
 
 X = features(df["sequence"], ks=(1, 2, 3))   # індекс guid успадковується
+# або кілька груп одразу, вмикаючи й вимикаючи їх по імені:
+X = build_features(df["sequence"], groups=("kmer", "pos", "motif"), ks=(1, 2, 3))
 oof = cross_validate(MedianBaseline, X, df)  # вирівнювання за guid
 print(format_score(score(df[TARGETS], oof)))
 ```
 
 Запуск із кореня репозиторію (щоб працював `import src.*`):
 `PYTHONPATH=. python your_script.py`.
+
+### Групи ознак
+
+Один модуль на групу, префікс у назвах колонок — щоб вмикати й вимикати групи
+в експериментах, не чіпаючи решту коду.
+
+| група    | префікс            | колонок | модуль             | що бачить |
+|----------|--------------------|---------|--------------------|-----------|
+| `kmer`   | `length`, `gc`, `k{k}_` | 2 + Σ4^k | `feat_kmer.py`   | склад: скільки чого є |
+| `pos`    | `pos_`             | 94      | `feat_pos.py`      | де саме: склад по вікнах від обох кінців |
+| `motif`  | `motif_`           | 23      | `feat_motif.py`    | полі-C, полі-піримідиновий тракт, Yn-Xm-AUG |
+| `struct` | `struct_`          | 35      | `feat_struct.py`   | профіль згортання по вікнах, шпильки |
+
+```bash
+python src/features.py                                   # kmer + pos + motif -> data/features/
+python src/features.py --groups kmer pos motif struct --ks 1 2 3 4 5 6
+pytest tests/test_features.py                            # перевірка проти сирої таблиці
+```
+
+`struct` не входить у `DEFAULT_GROUPS`: йому потрібен `pip install ViennaRNA`
+і це найповільніша група (~0.7 с на 600 нт на ядро).
+
+**Чому `pos` і `struct` саме такі.** `s_mfe` зі старої версії майже дублював
+довжину (довша послідовність — нижча енергія), а загальний склад не каже, *де*
+в послідовності сидять цитозини. Тому все нове — або частка, або енергія на
+нуклеотид, або відносна позиція; вікна рахуються і від 5'-кінця, і від
+3'-кінця, бо відстань до старт-кодону вимірюється в нуклеотидах, а не в
+частках довжини. На `log2_hepa` — цілі, де склад не працював, — десять
+найкорельованіших колонок зараз усі з групи `pos`.
 
 ### Протокол крос-валідації
 
@@ -281,10 +318,14 @@ Picornaviridae** — поза нею лише 3 активні на 980 рядк
 
 ## Що далі
 
-- [ ] `src/features.py` — k-мери (k = 4–6), довжина найдовшого C-ряду, GC,
-      позиційний склад
-- [ ] Ознаки вторинної структури / енергії згортання — найімовірніший шлях до
-      hepa, де склад не працює
+- [x] `src/features.py` — k-мери, GC, one-hot (`kmer`), позиційний склад по
+      вікнах (`pos`), полі-C / полі-піримідиновий тракт і Yn-Xm-AUG (`motif`)
+- [x] Ознаки вторинної структури — група `struct`: профіль по вікнах замість
+      одного `s_mfe`, який майже дублював довжину
+- [ ] CNN на one-hot (`onehot`) — єдиний підхід, що бачить порядок нуклеотидів;
+      на 1686 рядках спершу маленька мережа з сильною регуляризацією, радше як
+      джерело ознак для GBM, ніж самостійна модель
+- [ ] Ембедінги готових РНК-моделей, якщо вистачить часу
 - [ ] Моделі: ridge / ElasticNet, градієнтний бустинг; двостадійна схема
       (класифікація активності → регресія) для mtubes/tcell
 - [ ] Окрема модель для hepa
