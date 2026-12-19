@@ -1,0 +1,29 @@
+name: ires-hackathon
+
+# The working environment in this repo is a pip venv at .venv/ (Python 3.13.2).
+# The versions below are pinned to exactly what is installed there, so the pip
+# section reproduces that environment as-is. If you prefer conda-forge builds of
+# the scientific stack, move numpy/pandas/scipy/matplotlib up into `dependencies`
+# and relax the pins -- conda-forge may not carry every exact patch version.
+#
+#   conda env create -f environment.yml
+#   conda activate ires-hackathon
+#
+# Or, to reproduce the pip venv directly:
+#   python -m venv .venv
+#   .venv/Scripts/python -m pip install numpy==2.5.5 pandas==3.1.2 scipy==1.18.1 matplotlib==3.11.2 notebook==7.7.0
+
+channels:
+  - conda-forge
+
+dependencies:
+  - python=3.13.2
+  - pip
+  - pip:
+      # core analysis stack -- required by notebooks/01_eda.ipynb and src/
+      - numpy==2.5.5
+      - pandas==3.1.2
+      - scipy==1.18.1          # spearmanr, mannwhitneyu
+      - matplotlib==3.11.2
+      # notebook runtime (pulls in jupyter-server, ipykernel, nbformat, nbclient)
+      - notebook==7.7.0
