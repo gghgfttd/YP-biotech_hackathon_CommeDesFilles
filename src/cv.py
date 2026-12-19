@@ -34,7 +34,23 @@ from src.utils import align_to_index, describe_index_mismatch
 N_SPLITS = 5
 STRATIFY_COL = "active_mtubes"
 PROCESSED_DIR = DATA_DIR / "processed"
+
+# The original split, written before folds became seed-aware. It IS the
+# default-seed split, so it keeps being used for seed == RANDOM_STATE and every
+# result produced before repeated CV stays reproducible bit for bit.
 FOLDS_CSV = PROCESSED_DIR / "folds.csv"
+
+
+def folds_path(seed: int = RANDOM_STATE) -> Path:
+    """Where the fold assignment for `seed` lives.
+
+    seed == RANDOM_STATE maps to the pre-existing data/processed/folds.csv when
+    that file is present, so older experiments keep the exact same folds.
+    """
+    seeded = PROCESSED_DIR / f"folds_seed{seed}.csv"
+    if seed == RANDOM_STATE and not seeded.exists() and FOLDS_CSV.exists():
+        return FOLDS_CSV
+    return seeded
 
 # never allowed into the feature matrix: the targets themselves, anything derived
 # from them, the CV group and the analysis-only metadata.
@@ -85,18 +101,23 @@ def load_train(path: Path | None = None) -> pd.DataFrame:
 
 
 def make_folds(df: pd.DataFrame, folds_csv: Path | None = None,
-               force: bool = False) -> pd.DataFrame:
+               force: bool = False, seed: int = RANDOM_STATE) -> pd.DataFrame:
     """Attach a `fold` column to `df`.
 
     `df` may be indexed by guid already, or still carry a `guid` column. The
     result is always indexed by guid.
 
-    Writes data/processed/folds.csv (columns guid, cluster, fold) the first time
-    and reads it afterwards, mapping BY GUID rather than by row position, so the
-    split is stable across sessions and across any reordering of the rows. Pass
-    force=True to recompute and overwrite.
+    `seed` picks the split. Each seed gets its own file,
+    data/processed/folds_seed{seed}.csv (columns guid, cluster, fold), written
+    the first time and read afterwards, mapping BY GUID rather than by row
+    position. The default seed keeps using the original data/processed/folds.csv
+    so previously recorded results are unchanged. Pass force=True to recompute
+    and overwrite.
+
+    Repeating CV over several seeds is how a real improvement is told apart from
+    fold noise: see run_repeated() in src/models.py.
     """
-    folds_csv = Path(folds_csv) if folds_csv is not None else FOLDS_CSV
+    folds_csv = Path(folds_csv) if folds_csv is not None else folds_path(seed)
     out = _ensure_guid_index(df)
 
     if folds_csv.exists() and not force:
@@ -114,7 +135,7 @@ def make_folds(df: pd.DataFrame, folds_csv: Path | None = None,
         return out
 
     splitter = StratifiedGroupKFold(
-        n_splits=N_SPLITS, shuffle=True, random_state=RANDOM_STATE
+        n_splits=N_SPLITS, shuffle=True, random_state=seed
     )
     fold = np.full(len(out), -1, dtype=int)
     for k, (_, test_idx) in enumerate(
@@ -127,7 +148,7 @@ def make_folds(df: pd.DataFrame, folds_csv: Path | None = None,
 
     folds_csv.parent.mkdir(parents=True, exist_ok=True)
     out.reset_index()[[ID_COL, CV_GROUP_COL, "fold"]].to_csv(folds_csv, index=False)
-    print(f"wrote {folds_csv} ({len(out)} rows, {N_SPLITS} folds)")
+    print(f"wrote {folds_csv} ({len(out)} rows, {N_SPLITS} folds, seed={seed})")
     return out
 
 

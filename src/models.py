@@ -26,10 +26,13 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from src.config import CELL_TYPES, DATA_DIR, RANDOM_STATE, TARGETS
-from src.cv import cross_validate
-from src.metrics import MAX_SCORE, score, score_by_family
+from src.cv import cross_validate, make_folds
+from src.metrics import MAX_SCORE, PAIRS, W_BLOCK4_TOTAL, score, score_by_family
 
 EXPERIMENTS_CSV = DATA_DIR / "processed" / "experiments.csv"
+OOF_DIR = DATA_DIR / "processed" / "oof"
+
+BLOCK123_PER_CELL = 7.0 + 6.0 + 5.0   # 18 points per cell type from blocks 1-3
 
 GBM_DEFAULTS: dict = {
     "max_iter": 300,
@@ -110,10 +113,48 @@ def _pad_to_all_targets(oof: pd.DataFrame) -> pd.DataFrame:
     return oof.reindex(columns=list(TARGETS))
 
 
+def reachable_total(targets) -> float:
+    """Highest score these targets can reach, given the leaflet's block 4.
+
+    Blocks 1-3 give 18 points per cell type. Block 4 is ONE 21-point term built
+    from the mean of three pairwise Spearman correlations, and a pair whose
+    other cell type was never predicted contributes 0 to that mean. So a model
+    fitted on k cell types can only reach the share of block 4 that its
+    complete pairs cover:
+
+        1 cell type  -> 0 of 3 pairs ->  0.0  ->  18 points
+        2 cell types -> 1 of 3 pairs ->  7.0  ->  43 points
+        3 cell types -> 3 of 3 pairs -> 21.0  ->  75 points
+
+    The earlier version gave block 4 all-or-nothing and so understated a
+    two-target run as 36 instead of 43.
+    """
+    cells = {str(t).replace("log2_", "") for t in targets}
+    complete_pairs = sum(1 for c0, c1 in PAIRS if c0 in cells and c1 in cells)
+    block4 = W_BLOCK4_TOTAL * complete_pairs / len(PAIRS)
+    return BLOCK123_PER_CELL * len(cells) + block4
+
+
+def save_oof(oof: pd.DataFrame, name: str, seed: int,
+             oof_dir: Path | None = None) -> Path:
+    """Write out-of-fold predictions to data/processed/oof/{name}_seed{seed}.csv.
+
+    Indexed by guid so the files can be joined across models for an ensemble.
+    """
+    oof_dir = Path(oof_dir) if oof_dir is not None else OOF_DIR
+    oof_dir.mkdir(parents=True, exist_ok=True)
+    path = oof_dir / f"{name}_seed{seed}.csv"
+    oof.to_csv(path, index=True)       # index=guid
+    return path
+
+
 def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
                    df: pd.DataFrame, targets=None,
                    experiments_csv: Path | None = None,
                    target_family: str = "Picornaviridae",
+                   seed: int = RANDOM_STATE,
+                   save_predictions: bool = True,
+                   oof_dir: Path | None = None,
                    verbose: bool = True) -> dict:
     """Cross-validate, score, record one row in experiments.csv, return the result.
 
@@ -121,6 +162,11 @@ def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
     types score 0 and `partial` is True in the result: the total is then only
     the share of the 75 points those cell types can reach, NOT a comparable
     leaderboard number.
+
+    `seed` labels the run and names the saved OOF file; it does NOT build the
+    folds here -- pass a `df` whose folds already come from that seed (see
+    run_repeated). Out-of-fold predictions are written to
+    data/processed/oof/{name}_seed{seed}.csv unless save_predictions=False.
 
     The CSV is APPENDED to, never overwritten, so experiments accumulate.
     """
@@ -139,12 +185,13 @@ def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
     y_true = df[list(TARGETS)]
 
     res = score(y_true, oof_full)
-    fam = score_by_family(y_true, oof_full, df["family"], target_family=target_family)
+    # `family` is analysis-only and may be absent from a non-project table;
+    # its breakdown is a convenience, so a missing column must not fail the run.
+    fam = (score_by_family(y_true, oof_full, df["family"], target_family=target_family)
+           if "family" in df.columns else None)
 
     partial = set(targets) != set(TARGETS)
-    reachable = sum(
-        7.0 + 6.0 + 5.0 for t in targets
-    ) + (0.0 if partial else 21.0)   # block 4 needs at least two cell types
+    reachable = reachable_total(targets)
 
     out = {
         "name": name,
@@ -156,6 +203,7 @@ def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
         "partial": partial,
         "n_features": int(features_df.shape[1]),
         "n_rows": int(len(df)),
+        "seed": seed,
         "seconds": round(seconds, 1),
         "block1": res["block1_accuracy"],
         "block2": res["block2_rank"],
@@ -182,10 +230,13 @@ def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
         out[f"b4_{pair.replace('-', '_')}"] = rho
 
     for key, label in ((target_family, "picorna"), ("other", "other")):
-        out[f"{label}_n"] = fam["n"][key]
-        out[f"{label}_total"] = fam[key]["total"]
-        out[f"{label}_b1"] = fam[key]["block1_accuracy"]
-        out[f"{label}_b2"] = fam[key]["block2_rank"]
+        out[f"{label}_n"] = fam["n"][key] if fam else np.nan
+        out[f"{label}_total"] = fam[key]["total"] if fam else np.nan
+        out[f"{label}_b1"] = fam[key]["block1_accuracy"] if fam else np.nan
+        out[f"{label}_b2"] = fam[key]["block2_rank"] if fam else np.nan
+
+    if save_predictions:
+        out["oof_path"] = str(save_oof(oof_full, name, seed, oof_dir))
 
     out["_score"] = res            # full nested results, not written to CSV
     out["_score_by_family"] = fam
@@ -193,6 +244,109 @@ def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
 
     _append_row(out, experiments_csv, verbose=verbose)
     return out
+
+
+BLOCK_COLS = ["block1", "block2", "block3", "block4", "total"]
+
+
+def run_repeated(name: str, model_factory, features_df: pd.DataFrame,
+                 df: pd.DataFrame, seeds=(RANDOM_STATE, 1, 2), targets=None,
+                 experiments_csv: Path | None = None,
+                 oof_dir: Path | None = None,
+                 folds_dir: Path | None = None,
+                 verbose: bool = True) -> dict:
+    """Repeat the whole cross-validation under several fold seeds.
+
+    One CV run gives a single number with no error bar, and with 1686 rows the
+    fold draw moves the score by a non-trivial amount. Repeating over seeds
+    turns the score into mean +- std, which is what tells a real improvement
+    apart from a lucky split.
+
+    Each seed builds its OWN folds (make_folds(df, seed=seed)) and is recorded
+    in experiments.csv as a normal row carrying that seed. One extra summary
+    row is appended with seed="mean", the per-block means, and std_total.
+
+    `folds_dir` redirects where the per-seed fold files are written; leave it
+    None to use the project's data/processed. It is needed whenever `df` is not
+    the project's training table, since the committed folds.csv covers only
+    those guids.
+
+    Returns {"per_seed": [...], "mean": {...}, "std": {...}, "summary": DataFrame}.
+    """
+    seeds = list(seeds)
+    targets = list(targets) if targets is not None else list(TARGETS)
+    experiments_csv = Path(experiments_csv) if experiments_csv is not None else EXPERIMENTS_CSV
+
+    if verbose:
+        model_name, _ = _factory_description(model_factory)
+        print(f"=== run_repeated [{name}] {model_name} over seeds {seeds} ===")
+
+    per_seed = []
+    for seed in seeds:
+        folds_csv = (Path(folds_dir) / f"folds_seed{seed}.csv"
+                     if folds_dir is not None else None)
+        # each seed gets its own folds; folds_csv=None -> project data/processed
+        df_seed = make_folds(df, folds_csv=folds_csv, seed=seed)
+        res = run_experiment(
+            name, model_factory, features_df, df_seed, targets=targets,
+            experiments_csv=experiments_csv, seed=seed, oof_dir=oof_dir,
+            verbose=verbose,
+        )
+        per_seed.append(res)
+        if verbose:
+            print(f"  seed {seed}: total {res['total']:6.2f} / {res['reachable_total']:.0f}")
+
+    frame = pd.DataFrame([{**{"seed": r["seed"]},
+                           **{c: r[c] for c in BLOCK_COLS}} for r in per_seed])
+    mean = {c: float(frame[c].mean()) for c in BLOCK_COLS}
+    # ddof=1: these seeds are a sample of possible fold draws, not the whole set
+    std = {c: float(frame[c].std(ddof=1)) if len(frame) > 1 else 0.0 for c in BLOCK_COLS}
+
+    first = per_seed[0]
+    summary_row = {
+        "name": name,
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "model": first["model"],
+        "params": first["params"],
+        "targets": ",".join(targets),
+        "n_targets": len(targets),
+        "partial": first["partial"],
+        "n_features": int(features_df.shape[1]),
+        "n_rows": int(len(df)),
+        "seed": "mean",
+        "n_seeds": len(seeds),
+        "seeds": ",".join(str(x) for x in seeds),
+        "seconds": round(sum(r["seconds"] for r in per_seed), 1),
+        "max_total": MAX_SCORE,
+        "reachable_total": first["reachable_total"],
+        **{c: mean[c] for c in BLOCK_COLS},
+        **{f"std_{c}": std[c] for c in BLOCK_COLS},
+    }
+    _append_row(summary_row, experiments_csv, verbose=verbose)
+
+    summary = pd.DataFrame(
+        {"mean": pd.Series(mean), "std": pd.Series(std)}
+    ).loc[BLOCK_COLS]
+    summary["reachable"] = [21.0, 18.0, 15.0, 21.0, first["reachable_total"]]
+
+    if verbose:
+        print(f"  mean total {mean['total']:.2f} +- {std['total']:.2f} "
+              f"over {len(seeds)} seeds")
+    return {"per_seed": per_seed, "mean": mean, "std": std,
+            "summary": summary, "seeds": seeds, "frame": frame}
+
+
+def format_repeated(res: dict, name: str = "") -> str:
+    """mean +- std per block, as a short table."""
+    lines = [f"{name}  ({len(res['seeds'])} seeds: {res['seeds']})" if name else ""]
+    lines.append(f"  {'block':11} {'mean':>8} {'std':>7} {'reachable':>10}")
+    labels = {"block1": "1 accuracy", "block2": "2 rank", "block3": "3 magnitude",
+              "block4": "4 discrim.", "total": "TOTAL"}
+    for key in BLOCK_COLS:
+        row = res["summary"].loc[key]
+        lines.append(f"  {labels[key]:11} {row['mean']:8.2f} {row['std']:7.2f} "
+                     f"{row['reachable']:10.0f}")
+    return "\n".join(l for l in lines if l)
 
 
 def _append_row(result: dict, path: Path, verbose: bool = True) -> None:
