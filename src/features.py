@@ -67,7 +67,7 @@ def features(sequences: Iterable[str] | Sequence[str] | pd.Series,
     """Return DataFrame [len(sequences) x (2 + sum(4**k))], same row order as input.
 
     Columns: length, gc, then k{k}_{kmer} frequencies for each k in ks.
-    If `sequences` is a pandas Series its index is kept; otherwise 0..n-1.
+    If `sequences` is a pandas Series its index is kept; otherwise 0....n-1.
     """
     index = sequences.index if isinstance(sequences, pd.Series) else None
     seqs = [str(s) for s in sequences]
@@ -262,11 +262,4 @@ if __name__ == "__main__":
         check_structure(S, train)
         print(S.iloc[:3, :6].round(3).to_string())
 
-    out = Path(a.output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    X.to_parquet(out)
-    print(f"\nsaved {X.shape[0]} x {X.shape[1]} table (k = {ks}) -> {out}")
-    if a.structure_n != 0 and m == len(train):
-        sp = out.with_name(out.stem + "_structure.parquet")
-        S.to_parquet(sp)
-        print(f"saved structure features -> {sp}")
+    print(f"\ndone: {X.shape[0]} x {X.shape[1]} features (k = {ks}), nothing saved")
