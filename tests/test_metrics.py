@@ -11,7 +11,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.config import TARGETS
+from src.config import ID_COL, TARGETS
 from src.metrics import (
     MAX_SCORE,
     MIN_SPEARMAN_N,
@@ -36,7 +36,8 @@ def make_truth(n: int = 400, seed: int = 0) -> pd.DataFrame:
         ])
         rng.shuffle(vals)
         out[t] = vals
-    df = pd.DataFrame(out)
+    idx = pd.Index([f"g{i:05d}" for i in range(n)], name=ID_COL)
+    df = pd.DataFrame(out, index=idx)
     df.loc[df.index[:20], "log2_hepa"] = np.nan   # mirror the unmeasured hepa rows
     return df
 
@@ -81,8 +82,9 @@ def test_shuffled_prediction_scores_near_zero():
     truth = make_truth()
     rng = np.random.default_rng(7)
     perm = rng.permutation(len(truth))
-    pred = truth.iloc[perm].reset_index(drop=True)
-    pred.index = truth.index
+    # same guids, but each guid gets another row's VALUES
+    pred = pd.DataFrame(truth.to_numpy()[perm], index=truth.index,
+                        columns=truth.columns)
 
     res = score(truth, pred)
     assert res["total"] < 0.05 * MAX_SCORE, f"shuffled scored {res['total']:.2f}"
@@ -144,15 +146,16 @@ def test_nan_targets_are_masked_not_imputed():
           f"mtubes/tcell unaffected")
 
 
-def test_score_by_family_rejects_misaligned_index():
+def test_score_by_family_rejects_foreign_guids():
     truth = make_truth()
     pred = truth.copy()
-    fam = pd.Series(["Picornaviridae"] * len(truth), index=truth.index + 1)
+    fam = pd.Series(["Picornaviridae"] * len(truth),
+                    index=[f"z{i:05d}" for i in range(len(truth))])
     try:
         score_by_family(truth, pred, fam)
     except ValueError as exc:
-        assert "index" in str(exc).lower(), str(exc)
-        print("  ok: score_by_family rejects a family Series with a different index")
+        assert "guid" in str(exc).lower(), str(exc)
+        print("  ok: score_by_family rejects a family Series with foreign guids")
         return
     raise AssertionError("misaligned family index passed unnoticed")
 
@@ -168,6 +171,52 @@ def test_score_by_family_splits_rows():
     assert abs(res["overall"]["total"] - MAX_SCORE) < 1e-9
     print(f"  ok: family split is {res['n']['Picornaviridae']} / {res['n']['other']}, "
           "overall still perfect")
+
+
+def test_score_realigns_shuffled_prediction_by_guid():
+    """Row order is not meaningful: a reordered y_pred must score identically."""
+    truth = make_truth()
+    pred = truth.copy()
+    shuffled = pred.sample(frac=1.0, random_state=11)
+    assert not shuffled.index.equals(pred.index), "test should actually reorder"
+
+    a = score(truth, pred)
+    b = score(truth, shuffled)
+    assert a["total"] == b["total"], (a["total"], b["total"])
+    assert abs(b["total"] - MAX_SCORE) < 1e-9
+    print(f"  ok: reordered y_pred scores identically ({b['total']:.2f}/75)")
+
+
+def test_score_rejects_different_guid_sets():
+    truth = make_truth()
+    missing = truth.iloc[:-4]
+    try:
+        score(truth, missing)
+    except ValueError as exc:
+        assert "guid" in str(exc).lower() and "4" in str(exc), str(exc)
+    else:
+        raise AssertionError("score accepted y_pred with missing guids")
+
+    foreign = truth.copy()
+    foreign.index = [f"q{i:05d}" for i in range(len(foreign))]
+    try:
+        score(truth, foreign)
+    except ValueError as exc:
+        assert "guid" in str(exc).lower()
+        print("  ok: score rejects missing and foreign guids")
+        return
+    raise AssertionError("score accepted a foreign guid set")
+
+
+def test_score_by_family_realigns_family_by_guid():
+    truth = make_truth()
+    fam = pd.Series(["Picornaviridae"] * 150 + ["Other"] * (len(truth) - 150),
+                    index=truth.index)
+    a = score_by_family(truth, truth, fam)
+    b = score_by_family(truth, truth, fam.sample(frac=1.0, random_state=3))
+    assert a["n"] == b["n"], (a["n"], b["n"])
+    assert a["overall"]["total"] == b["overall"]["total"]
+    print(f"  ok: reordered family Series gives the same split {a['n']}")
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ from scipy.stats import spearmanr
 from sklearn.metrics import average_precision_score
 
 from src.config import CELL_TYPES
-from src.cv import _check_index_match
+from src.utils import align_to_index
 
 # --- constants ---------------------------------------------------------------
 # Taken from the official scoring leaflet of the organisers (Winter Omics
@@ -94,15 +94,32 @@ def _as_arrays(y_true, y_pred, cell):
     return yt, yp
 
 
+def _aligned_pair(y_true, y_pred):
+    """Coerce both sides to DataFrames and align y_pred onto y_true BY GUID.
+
+    Raises ValueError when the two carry different guids. A plain dict or array
+    has no guid index, so it is only accepted when both sides are index-free in
+    the same way -- otherwise the mismatch is reported rather than guessed at.
+    """
+    yt = y_true if isinstance(y_true, pd.DataFrame) else pd.DataFrame(y_true)
+    yp = y_pred if isinstance(y_pred, pd.DataFrame) else pd.DataFrame(y_pred)
+    yp = align_to_index(yp, yt.index, "y_pred", ref_name="y_true")
+    return yt, yp
+
+
 def score(y_true, y_pred, verbose: bool = False) -> dict:
     """Full leaflet score for log2 predictions.
 
     y_true / y_pred: DataFrame (or dict) carrying log2_mtubes, log2_tcell, log2_hepa.
-    Rows where y_true is NaN are masked out for that cell type.
+    y_pred is aligned onto y_true BY GUID, so a different row order is harmless
+    and a different set of guids raises ValueError. Rows where y_true is NaN are
+    masked out for that cell type.
 
     Returns a dict with the four block totals, the overall total and a per-cell
     breakdown of every intermediate quantity.
     """
+    y_true, y_pred = _aligned_pair(y_true, y_pred)
+
     detail: dict[str, dict] = {}
     s1 = s2 = s3 = 0.0
 
@@ -220,15 +237,8 @@ def score_by_family(y_true, y_pred, family: pd.Series, target_family: str = "Pic
     activity, so a single pooled number hides which regime the model is fitting.
     `family` is used to slice the evaluation only -- never as a model feature.
     """
-    fam_in = pd.Series(family)
-    yt_in = pd.DataFrame(y_true)
-    yp_in = pd.DataFrame(y_pred)
-    _check_index_match("y_true", yt_in, "y_pred", yp_in)
-    _check_index_match("y_true", yt_in, "family", fam_in)
-
-    fam = fam_in.reset_index(drop=True)
-    yt = yt_in.reset_index(drop=True)
-    yp = yp_in.reset_index(drop=True)
+    yt, yp = _aligned_pair(y_true, y_pred)
+    fam = align_to_index(pd.Series(family), yt.index, "family", ref_name="y_true")
 
     inside = (fam == target_family).to_numpy()
     out = {

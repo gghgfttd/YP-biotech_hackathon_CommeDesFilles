@@ -1,5 +1,8 @@
 """Cross-validation for the IRES regression task.
 
+Team convention: every table is indexed by `guid` and row order is not
+meaningful. Frames handed in here are aligned by guid, not by position.
+
 Folds are grouped by `cluster` (no cluster may span folds) and stratified on
 `active_mtubes`, the scarcest of the three activity labels. The assignment is
 written once to data/processed/folds.csv and reused afterwards, so every
@@ -24,7 +27,9 @@ from src.config import (
     REL_COLS,
     SEQ_COL,
     TARGETS,
+    TRAIN_TSV,
 )
+from src.utils import align_to_index, describe_index_mismatch
 
 N_SPLITS = 5
 STRATIFY_COL = "active_mtubes"
@@ -38,26 +43,74 @@ LEAKY_COLS = set(TARGETS) | set(REL_COLS) | set(ACTIVE_COLS) | set(META_COLS) | 
 }
 
 
+def _ensure_guid_index(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy indexed by guid, accepting either a guid column or a guid index."""
+    if df.index.name == ID_COL:
+        out = df.copy()
+    elif ID_COL in df.columns:
+        out = df.set_index(ID_COL)
+    else:
+        raise ValueError(
+            f"df must be indexed by {ID_COL!r} or carry a {ID_COL!r} column; "
+            f"index name is {df.index.name!r}, columns are {list(df.columns)[:8]}"
+        )
+    dup = out.index[out.index.duplicated()].unique()
+    if len(dup):
+        raise ValueError(f"df has {len(dup)} duplicated {ID_COL}(s), e.g. {list(dup[:5])}")
+    return out
+
+
+def load_train(path: Path | None = None) -> pd.DataFrame:
+    """Read the training TSV and return it indexed by `guid`.
+
+    Fails if any guid repeats: the whole pipeline aligns tables by guid, so a
+    duplicate would make that alignment ambiguous rather than merely untidy.
+    """
+    path = Path(path) if path is not None else TRAIN_TSV
+    df = pd.read_csv(path, sep="\t")
+
+    if ID_COL not in df.columns:
+        raise ValueError(f"{path} has no {ID_COL!r} column; columns are {list(df.columns)}")
+
+    dup = df[ID_COL][df[ID_COL].duplicated()].unique()
+    if len(dup):
+        raise ValueError(
+            f"{path} has {len(dup)} duplicated {ID_COL}(s), e.g. {list(dup[:5])}; "
+            "guids must be unique because every table is aligned by guid."
+        )
+    if df[ID_COL].isna().any():
+        raise ValueError(f"{path} has {int(df[ID_COL].isna().sum())} missing {ID_COL} value(s)")
+
+    return df.set_index(ID_COL)
+
+
 def make_folds(df: pd.DataFrame, folds_csv: Path | None = None,
                force: bool = False) -> pd.DataFrame:
     """Attach a `fold` column to `df`.
 
-    Writes data/processed/folds.csv the first time and reads it afterwards, so the
-    split is stable across sessions. Pass force=True to recompute and overwrite.
+    `df` may be indexed by guid already, or still carry a `guid` column. The
+    result is always indexed by guid.
+
+    Writes data/processed/folds.csv (columns guid, cluster, fold) the first time
+    and reads it afterwards, mapping BY GUID rather than by row position, so the
+    split is stable across sessions and across any reordering of the rows. Pass
+    force=True to recompute and overwrite.
     """
     folds_csv = Path(folds_csv) if folds_csv is not None else FOLDS_CSV
-    out = df.copy()
+    out = _ensure_guid_index(df)
 
     if folds_csv.exists() and not force:
         stored = pd.read_csv(folds_csv)
-        missing = set(out[ID_COL]) - set(stored[ID_COL])
-        if missing:
-            raise ValueError(
-                f"{folds_csv} is missing {len(missing)} guid(s) present in df; "
-                "delete the file or call make_folds(..., force=True) to rebuild."
-            )
         mapping = stored.set_index(ID_COL)["fold"]
-        out["fold"] = out[ID_COL].map(mapping).astype(int)
+        missing = out.index.difference(mapping.index)
+        if len(missing):
+            raise ValueError(
+                f"{folds_csv} is missing {len(missing)} guid(s) present in df, "
+                f"e.g. {list(missing[:5])}; delete the file or call "
+                "make_folds(..., force=True) to rebuild."
+            )
+        # mapped BY GUID, never by position
+        out["fold"] = mapping.reindex(out.index).to_numpy(dtype=int)
         return out
 
     splitter = StratifiedGroupKFold(
@@ -73,7 +126,7 @@ def make_folds(df: pd.DataFrame, folds_csv: Path | None = None,
     out["fold"] = fold
 
     folds_csv.parent.mkdir(parents=True, exist_ok=True)
-    out[[ID_COL, CV_GROUP_COL, "fold"]].to_csv(folds_csv, index=False)
+    out.reset_index()[[ID_COL, CV_GROUP_COL, "fold"]].to_csv(folds_csv, index=False)
     print(f"wrote {folds_csv} ({len(out)} rows, {N_SPLITS} folds)")
     return out
 
@@ -148,30 +201,6 @@ def check_feature_frame(features_df: pd.DataFrame) -> None:
         )
 
 
-def _check_index_match(name_a: str, a, name_b: str, b) -> None:
-    """Both objects must share an identical index, not merely the same length.
-
-    Features are consumed positionally, so a length-only check would silently
-    pair row i of one frame with a different row i of the other after any
-    reindex, sort or filter.
-    """
-    ia, ib = pd.Index(a.index), pd.Index(b.index)
-    if len(ia) != len(ib):
-        raise ValueError(
-            f"{name_a} has {len(ia)} rows, {name_b} has {len(ib)}; "
-            "they must be aligned row for row."
-        )
-    if not ia.equals(ib):
-        diff = int((ia != ib).sum()) if len(ia) == len(ib) else len(ia)
-        first = next((j for j, (x, y) in enumerate(zip(ia, ib)) if x != y), None)
-        raise ValueError(
-            f"{name_a} and {name_b} have the same length but different indexes "
-            f"({diff} position(s) differ, first at position {first}: "
-            f"{ia[first]!r} vs {ib[first]!r}). Call .reset_index(drop=True) on "
-            "both, or reindex one to match the other."
-        )
-
-
 def cross_validate(model_factory, features_df: pd.DataFrame, df: pd.DataFrame,
                    targets=None, row_mask=None, verbose: bool = True) -> pd.DataFrame:
     """Out-of-fold predictions for every row and every target.
@@ -188,12 +217,19 @@ def cross_validate(model_factory, features_df: pd.DataFrame, df: pd.DataFrame,
     predicted, so the out-of-fold frame stays comparable across configurations.
     Targets absent from the dict, and row_mask=None, keep the default behaviour.
 
-    Returns a DataFrame indexed like `df`, with one column per target.
+    `features_df` is aligned to `df` BY GUID: the same guids in a different
+    order are realigned silently, a different set of guids raises ValueError.
+
+    Returns a DataFrame indexed by guid, with one column per target.
     """
     targets = list(targets) if targets is not None else list(TARGETS)
+    df = _ensure_guid_index(df)
     if "fold" not in df.columns:
         raise ValueError("df has no `fold` column -- call make_folds(df) first")
-    _check_index_match("features_df", features_df, "df", df)
+
+    # same guids in a different order is fine and is silently realigned; a
+    # different set of guids is an error naming what is missing on each side.
+    features_df = align_to_index(features_df, df.index, "features_df", ref_name="df")
     check_feature_frame(features_df)
 
     masks: dict[str, np.ndarray] = {}
@@ -210,12 +246,9 @@ def cross_validate(model_factory, features_df: pd.DataFrame, df: pd.DataFrame,
             )
         for tgt, m in row_mask.items():
             if isinstance(m, pd.Series):
-                if not pd.Index(m.index).equals(pd.Index(df.index)):
-                    raise ValueError(
-                        f"row_mask[{tgt!r}] has an index that does not match df; "
-                        "align it to df (e.g. both .reset_index(drop=True))."
-                    )
-                arr = m.to_numpy()
+                # aligned by guid, so a reordered mask is accepted
+                arr = align_to_index(m, df.index, f"row_mask[{tgt!r}]",
+                                     ref_name="df").to_numpy()
             else:
                 arr = np.asarray(m)
             if arr.ndim != 1 or len(arr) != len(df):
