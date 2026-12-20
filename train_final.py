@@ -18,7 +18,8 @@ the exact column order, row counts and library versions.
 Usage:
     python train_final.py                       # ensemble: per-cell + pooled
     python train_final.py --separate-only       # fallback: per-cell models only
-    python train_final.py --alpha 0.4           # other ensemble weight
+    python train_final.py --no-common           # ensemble without the shared head
+    python train_final.py --alpha 0.4 --w-common 0.3
 """
 
 from __future__ import annotations
@@ -35,8 +36,8 @@ import joblib        # ships with scikit-learn; not an extra dependency
 import numpy as np
 import pandas as pd
 
-from src.config import CELL_TYPES, PROJECT_ROOT, TRAIN_TSV
-from src.cv import check_feature_frame, load_train
+from src.config import ACTIVITY_THRESHOLD, CELL_TYPES, PROJECT_ROOT, TRAIN_TSV
+from src.cv import check_feature_frame, cross_validate, load_train, make_folds
 from src.features import build_features
 from src.models import make_gbm
 from src.pooled import CELL_COLS, build_long
@@ -67,6 +68,19 @@ POOLED_MODEL_FILE = "model_pooled.joblib"
 #: than three separate models (34.01 against 35.07).
 POOLED_OVERRIDES = {"max_iter": 600, "max_leaf_nodes": 31}
 
+#: weight of the shared cross-cell component added to every cell's log2.
+#: 09_common_head.ipynb swept it: block 4 is invariant by construction (the term
+#: cancels in y_c - y_c', verified bitwise at every w and seed), block 2 rises
+#: monotonically, and the paired test is significant from w = 0.1 to 0.7.
+#: 0.4 is the middle of the 0.3-0.5 plateau, not the measured maximum (w = 1.0
+#: scores higher but its spread grows faster than the gain and paired
+#: significance is lost), so it is not a value tuned on the out-of-fold folds.
+DEFAULT_W_COMMON = 0.4
+
+
+def head_filename(cell: str) -> str:
+    return f"model_head_{cell}.joblib"
+
 
 def model_filename(cell: str) -> str:
     return f"model_{cell}.joblib"
@@ -93,6 +107,9 @@ def train_final(df: pd.DataFrame,
                 pooled_factory=None,
                 alpha: float = DEFAULT_ALPHA,
                 pooled: bool = True,
+                head_factory=None,
+                w_common: float = DEFAULT_W_COMMON,
+                common: bool = True,
                 verbose: bool = True) -> dict:
     """Fit one model per cell type on all measured rows and write models/.
 
@@ -111,12 +128,15 @@ def train_final(df: pd.DataFrame,
     """
     if not 0.0 <= alpha <= 1.0:
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
+    if w_common < 0.0:
+        raise ValueError(f"w_common must be non-negative, got {w_common}")
     model_dir = Path(model_dir) if model_dir is not None else MODEL_DIR
     model_dir.mkdir(parents=True, exist_ok=True)
     groups, ks = list(groups), list(ks)
     model_factory = model_factory if model_factory is not None else make_gbm()
     pooled_factory = (pooled_factory if pooled_factory is not None
                       else make_gbm(**POOLED_OVERRIDES))
+    head_factory = head_factory if head_factory is not None else make_gbm()
 
     if "sequence" not in df.columns:
         raise ValueError("training table has no `sequence` column")
@@ -208,6 +228,15 @@ def train_final(df: pd.DataFrame,
         print("  pooled model SKIPPED (--separate-only): "
               "inference will use the three per-cell models alone")
 
+    common_head = None
+    if common and w_common > 0.0:
+        common_head = _train_common_heads(
+            X, df, model_dir, head_factory, w_common, verbose=verbose)
+        t_fit_total += common_head["seconds"]
+    elif verbose:
+        why = "--no-common" if not common else "w_common = 0"
+        print(f"  common head SKIPPED ({why})")
+
     manifest = {
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "train_rows": int(len(df)),
@@ -219,6 +248,7 @@ def train_final(df: pd.DataFrame,
         "model": {"name": model_name, "params": model_params},
         "cells": cells,
         "ensemble": ensemble,
+        "common_head": common_head,
         "versions": _versions(),
     }
     (model_dir / MANIFEST_NAME).write_text(
@@ -230,6 +260,112 @@ def train_final(df: pd.DataFrame,
         print(f"total: features {t_features:.1f}s + fit {t_fit_total:.1f}s "
               f"= {t_features + t_fit_total:.1f}s")
     return manifest
+
+
+def _head_stats(X: pd.DataFrame, df: pd.DataFrame, head_factory,
+                verbose: bool = True) -> tuple[dict, str]:
+    """Mean and sd of each head's predictions, for standardising on new data.
+
+    These have to be FIXED numbers stored here, not recomputed per input file:
+    standardising against the batch would make one sequence's prediction depend
+    on which other sequences were submitted with it.
+
+    They are measured OUT OF FOLD, because that is the regime they must
+    describe -- a head predicting sequences it has never seen. In-sample
+    predictions of a gradient-boosted model are measurably wider (this project's
+    heads: x1.16, x1.14 and x1.52 for mtubes, tcell and hepa), so in-sample
+    statistics would shrink the component below the weight it was calibrated at,
+    and unevenly across cell types. Tables without a `cluster` column cannot be
+    folded; those fall back to in-sample statistics, and the manifest records
+    which was used.
+    """
+    try:
+        folded = make_folds(df)
+        oof = cross_validate(
+            head_factory, X, folded, verbose=False,
+            row_mask={t: (folded[t] > ACTIVITY_THRESHOLD).fillna(False) for t in
+                      [f"log2_{c}" for c in CELL_TYPES]},
+        )
+        stats = {c: {"mean": float(oof[f"log2_{c}"].mean()),
+                     "sd": float(oof[f"log2_{c}"].std())} for c in CELL_TYPES}
+        return stats, "oof"
+    except Exception as exc:                       # no cluster column, too few rows, ...
+        if verbose:
+            print(f"    out-of-fold statistics unavailable ({type(exc).__name__}: "
+                  f"{exc}); falling back to in-sample")
+        values = X.to_numpy(dtype=float)
+        stats = {}
+        for cell in CELL_TYPES:
+            target = f"log2_{cell}"
+            rows = (df[target] > ACTIVITY_THRESHOLD).fillna(False).to_numpy()
+            if rows.sum() == 0:
+                raise ValueError(
+                    f"no active rows for {cell}; the shared component cannot be "
+                    "built. Pass common=False (--no-common)."
+                )
+            model = head_factory()
+            model.fit(values[rows], df[target].to_numpy(dtype=float)[rows])
+            pred = model.predict(values)
+            stats[cell] = {"mean": float(np.mean(pred)), "sd": float(np.std(pred, ddof=1))}
+        return stats, "insample"
+
+
+def _train_common_heads(X: pd.DataFrame, df: pd.DataFrame, model_dir: Path,
+                        head_factory, w_common: float, verbose: bool = True) -> dict:
+    """Fit one head per cell on that cell's ACTIVES, and store it with its stats.
+
+    "Active" is the leaflet's definition, read from the measured log2 (> 0),
+    never from the active_* column and never from a prediction.
+
+    The three heads feed ONE shared component added identically to all three
+    cell types, so the pairwise differences block 4 is scored on are untouched.
+    """
+    t0 = time.perf_counter()
+    values = X.to_numpy(dtype=float)
+    stats, source = _head_stats(X, df, head_factory, verbose=verbose)
+
+    n_actives = {}
+    for cell in CELL_TYPES:
+        target = f"log2_{cell}"
+        rows = (df[target] > ACTIVITY_THRESHOLD).fillna(False).to_numpy()
+        n_actives[cell] = int(rows.sum())
+        if n_actives[cell] == 0:
+            raise ValueError(
+                f"no active rows for {cell} (log2 > {ACTIVITY_THRESHOLD}), so its "
+                "head cannot be fitted and the shared component cannot be built. "
+                "Pass common=False (--no-common) to train without it."
+            )
+        model = head_factory()
+        model.fit(values[rows], df[target].to_numpy(dtype=float)[rows])
+        joblib.dump(model, model_dir / head_filename(cell))
+
+    seconds = time.perf_counter() - t0
+    mean_sd = float(np.mean([stats[c]["sd"] for c in CELL_TYPES]))
+
+    if verbose:
+        print(f"  heads   fitted on actives only "
+              f"({', '.join(f'{c} {n_actives[c]}' for c in CELL_TYPES)})  "
+              f"-> model_head_*.joblib  ({seconds:.1f}s)")
+        print(f"  common component: w = {w_common}, statistics from {source}, "
+              f"mean(sd) = {mean_sd:.4f}")
+
+    return {
+        "w": float(w_common),
+        "note": ("y_c = base_c + w * mean(sd) * mean_c[(m_c - mean_c) / sd_c]; "
+                 "the same value is added to all three cell types, so the "
+                 "differences y_c - y_c' that block 4 scores are unchanged"),
+        "head_files": {c: head_filename(c) for c in CELL_TYPES},
+        "model": {"name": getattr(head_factory, "model_name", None),
+                  "params": getattr(head_factory, "params", None)},
+        # heads take the SAME wide feature matrix as the per-cell models
+        "feature_columns": list(X.columns),
+        "n_features": int(X.shape[1]),
+        "stats_source": source,
+        "stats": stats,
+        "mean_sd": mean_sd,
+        "n_actives_trained": n_actives,
+        "seconds": round(seconds, 1),
+    }
 
 
 def main(argv=None) -> int:
@@ -245,15 +381,23 @@ def main(argv=None) -> int:
     ap.add_argument("--alpha", type=float, default=DEFAULT_ALPHA,
                     help=f"weight of the per-cell models in the ensemble "
                          f"(default: {DEFAULT_ALPHA}; 1.0 = per-cell only)")
+    ap.add_argument("--w-common", type=float, default=DEFAULT_W_COMMON,
+                    help=f"weight of the shared cross-cell component "
+                         f"(default: {DEFAULT_W_COMMON}; 0 disables it)")
+    ap.add_argument("--no-common", action="store_true",
+                    help="skip the three heads and the shared component")
     ap.add_argument("--separate-only", action="store_true",
-                    help="train only the three per-cell models, no pooled model; "
-                         "the fallback if anything goes wrong with the ensemble")
+                    help="train only the three per-cell models: no pooled model "
+                         "and no common heads; the fallback if anything goes "
+                         "wrong with the ensemble")
     a = ap.parse_args(argv)
 
     df = load_train(a.train)
     print(f"train: {len(df)} rows from {a.train}")
     train_final(df, groups=a.groups, ks=a.ks, model_dir=a.model_dir,
-                alpha=a.alpha, pooled=not a.separate_only)
+                alpha=a.alpha, pooled=not a.separate_only,
+                w_common=a.w_common,
+                common=not (a.separate_only or a.no_common))
     return 0
 
 

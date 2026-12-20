@@ -40,6 +40,14 @@ from train_final import train_final
 REL_COLS = [f"rel_{c}" for c in CELL_TYPES]
 TINY_KS = (1, 2, 3)          # 2 + 4 + 16 + 64 = 86 columns, fast to build
 
+# The fixtures deliberately do NOT use a near-degenerate model. Block 4 is a
+# RANK statistic on y_c - y_c'; adding the same shift to both is exact in real
+# arithmetic but can round by one ulp, which only matters where predictions are
+# tied. A 4-iteration, 4-leaf model emits ~7 distinct values over 60 rows, so
+# ties are everywhere and tie-breaking moves block 4 by 0.05; at 80 iterations
+# and 16 leaves all 60 predictions are distinct and the invariance is exact,
+# which is the regime the real 1686-row models are in.
+
 
 # --- fixtures ----------------------------------------------------------------
 
@@ -54,8 +62,13 @@ def _synthetic_train(n: int = 60, seed: int = 0) -> pd.DataFrame:
 
     frame = pd.DataFrame({"sequence": seqs}, index=pd.Index(guids, name="guid"))
     gc = np.array([(s.count("G") + s.count("C")) / len(s) for s in seqs])
+    # gc standardised then scaled wide, so every cell straddles zero: each has
+    # both actives and inactives (needed by the common heads), predictions keep
+    # both signs ("ratios, not logarithms" stays testable), and the target is
+    # still a learnable function of the features
+    gc_z = (gc - gc.mean()) / gc.std()
     for k, cell in enumerate(CELL_TYPES):
-        frame[f"log2_{cell}"] = 4.0 * gc - 2.0 + 0.3 * rng.normal(size=n) + k
+        frame[f"log2_{cell}"] = 3.0 * gc_z + 0.3 * rng.normal(size=n) + (k - 1) * 0.5
     # informative missingness, as in the real table (88 rows without hepa)
     frame.loc[frame.index[:7], "log2_hepa"] = np.nan
     return frame
@@ -68,8 +81,23 @@ def trained(tmp_path_factory):
     model_dir = tmp_path_factory.mktemp("models")
     manifest = train_final(
         df, groups=["kmer"], ks=TINY_KS, model_dir=model_dir,
-        model_factory=make_gbm(max_iter=5, max_leaf_nodes=4, min_samples_leaf=2),
+        model_factory=make_gbm(max_iter=80, max_leaf_nodes=16, min_samples_leaf=2),
+        pooled_factory=make_gbm(max_iter=80, max_leaf_nodes=16, min_samples_leaf=2),
+        head_factory=make_gbm(max_iter=80, max_leaf_nodes=16, min_samples_leaf=2),
         verbose=False,
+    )
+    return {"df": df, "model_dir": model_dir, "manifest": manifest}
+
+
+@pytest.fixture(scope="module")
+def trained_separate(tmp_path_factory):
+    """A model directory trained with --separate-only: no pooled model at all."""
+    df = _synthetic_train()
+    model_dir = tmp_path_factory.mktemp("models_sep")
+    manifest = train_final(
+        df, groups=["kmer"], ks=TINY_KS, model_dir=model_dir,
+        model_factory=make_gbm(max_iter=80, max_leaf_nodes=16, min_samples_leaf=2),
+        pooled=False, common=False, verbose=False,
     )
     return {"df": df, "model_dir": model_dir, "manifest": manifest}
 
@@ -120,8 +148,9 @@ def test_output_is_ratios_not_logarithms(trained, tmp_path):
 
     got = out.set_index("guid")
     any_negative_log2 = False
+    expected_log2 = inference.predict_log2(X, models, manifest, verbose=False)
     for cell in CELL_TYPES:
-        log2 = models[cell].predict(X.to_numpy(dtype=float))
+        log2 = expected_log2[f"log2_{cell}"].to_numpy()
         assert np.allclose(got[f"rel_{cell}"].to_numpy(), np.exp2(log2))
         assert np.allclose(np.log2(got[f"rel_{cell}"].to_numpy()), log2)
         # the raw log2 values are NOT what was written
@@ -184,11 +213,13 @@ def test_run_fails_loudly_on_a_broken_model(trained, tmp_path, monkeypatch):
         def predict(self, X):
             return np.full(len(X), np.nan)
 
-    monkeypatch.setattr(inference, "load_models",
-                        lambda manifest, model_dir=None: {c: NaNModel() for c in CELL_TYPES})
+    monkeypatch.setattr(
+        inference, "load_models",
+        lambda manifest, model_dir=None: {
+            "separate": {c: NaNModel() for c in CELL_TYPES}, "pooled": None})
     src = _write_input(tmp_path / "in.csv", trained["df"], n=5)
     out = tmp_path / "must_not_exist.csv"
-    with pytest.raises(ValueError, match="NaN"):
+    with pytest.raises(ValueError, match="non-finite|NaN"):
         run(src, out, model_dir=trained["model_dir"], verbose=False)
     assert not out.exists()
 
@@ -346,77 +377,276 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
 
 
-# --- bonus task: a specialist trained on one organiser-named cell type -------
+# --- the ensemble ------------------------------------------------------------
+
+def test_manifest_records_the_ensemble(trained):
+    ens = trained["manifest"]["ensemble"]
+    assert ens is not None
+    assert ens["alpha"] == 0.5
+    assert ens["pooled_model_file"] == "model_pooled.joblib"
+    assert (trained["model_dir"] / ens["pooled_model_file"]).exists()
+    # long-format columns = wide features + the three one-hot cell columns
+    wide = trained["manifest"]["feature_columns"]
+    assert ens["pooled_feature_columns"][:len(wide)] == wide
+    assert ens["pooled_feature_columns"][len(wide):] == ens["cell_columns"]
+    assert ens["cell_columns"] == [f"cell_{c}" for c in CELL_TYPES]
+    # one long row per measurement, nothing imputed
+    assert ens["n_rows_trained"] == sum(ens["rows_per_cell"].values())
+    assert ens["rows_per_cell"]["hepa"] < ens["rows_per_cell"]["mtubes"]
+
+
+def test_prediction_is_the_average_of_both_components(trained, tmp_path):
+    """final log2 must be exactly alpha*per-cell + (1-alpha)*pooled."""
+    src = _write_input(tmp_path / "in.csv", trained["df"])
+    manifest = load_manifest(trained["model_dir"])
+    models = load_models(manifest, trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+
+    blended = inference.predict_log2(X, models, manifest, verbose=False)
+    alpha = manifest["ensemble"]["alpha"]
+    shift = inference.common_component(X, models, manifest).to_numpy()
+
+    for cell in CELL_TYPES:
+        sep = models["separate"][cell].predict(X.to_numpy(dtype=float))
+        pooled = models["pooled"].predict(
+            inference._pooled_matrix(X, cell, manifest))
+        assert np.allclose(blended[f"log2_{cell}"].to_numpy(),
+                           alpha * sep + (1 - alpha) * pooled + shift)
+        # the blend is genuinely different from either component
+        assert not np.allclose(blended[f"log2_{cell}"].to_numpy(), sep)
+        assert not np.allclose(blended[f"log2_{cell}"].to_numpy(), pooled)
+
+
+def test_pooled_matrix_marks_the_right_cell(trained, tmp_path):
+    src = _write_input(tmp_path / "in.csv", trained["df"], n=4)
+    manifest = load_manifest(trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+    n_wide = len(manifest["feature_columns"])
+
+    for i, cell in enumerate(CELL_TYPES):
+        M = inference._pooled_matrix(X, cell, manifest)
+        assert M.shape == (len(X), manifest["ensemble"]["n_pooled_features"])
+        onehot = M[:, n_wide:]
+        assert (onehot.sum(axis=1) == 1).all()
+        assert (onehot[:, i] == 1).all()
+        np.testing.assert_allclose(M[:, :n_wide], X.to_numpy(dtype=float))
+
+
+def test_separate_only_skips_the_pooled_model(trained, tmp_path):
+    """The fallback must reproduce the per-cell models exactly."""
+    src = _write_input(tmp_path / "in.csv", trained["df"])
+    manifest = load_manifest(trained["model_dir"])
+    models = load_models(manifest, trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+
+    only = inference.predict_log2(X, models, manifest, use_ensemble=False,
+                                  verbose=False)
+    for cell in CELL_TYPES:
+        sep = models["separate"][cell].predict(X.to_numpy(dtype=float))
+        np.testing.assert_allclose(only[f"log2_{cell}"].to_numpy(), sep)
+
+    ens_out = run(src, tmp_path / "e.csv", model_dir=trained["model_dir"],
+                  verbose=False)
+    sep_out = run(src, tmp_path / "s.csv", model_dir=trained["model_dir"],
+                  use_ensemble=False, verbose=False)
+    assert list(ens_out.columns) == list(sep_out.columns) == SUBMISSION_COLS
+    assert not np.allclose(ens_out[REL_COLS].to_numpy(),
+                           sep_out[REL_COLS].to_numpy())
+
+
+def test_separate_only_training_produces_no_ensemble(trained_separate, tmp_path):
+    """pooled=False must leave a usable, ensemble-free model directory."""
+    assert trained_separate["manifest"]["ensemble"] is None
+    assert not (trained_separate["model_dir"] / "model_pooled.joblib").exists()
+
+    src = _write_input(tmp_path / "in.csv", trained_separate["df"], n=8)
+    out = run(src, tmp_path / "out.csv", model_dir=trained_separate["model_dir"],
+              verbose=False)
+    assert list(out.columns) == SUBMISSION_COLS
+    assert (out[REL_COLS].to_numpy() > 0).all()
+    assert np.isfinite(out[REL_COLS].to_numpy()).all()
+
+
+def test_missing_pooled_weights_raise_a_useful_error(trained, tmp_path):
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(trained["manifest"]), encoding="utf-8")
+    for cell in CELL_TYPES:
+        (tmp_path / f"model_{cell}.joblib").write_bytes(
+            (trained["model_dir"] / f"model_{cell}.joblib").read_bytes())
+    with pytest.raises(FileNotFoundError, match="separate-only"):
+        load_models(trained["manifest"], tmp_path)
+
+
+def test_train_final_rejects_a_bad_alpha():
+    df = _synthetic_train(n=20)
+    for bad in (-0.1, 1.5):
+        with pytest.raises(ValueError, match="alpha"):
+            train_final(df, groups=["kmer"], ks=(1,), model_dir=None, alpha=bad)
+
+
+# --- the shared cross-cell component -----------------------------------------
 
 @pytest.fixture(scope="module")
-def specialist(tmp_path_factory):
-    """A model directory holding ONE cell type, as the bonus task asks for."""
+def trained_w0(tmp_path_factory):
+    """Same models, but the common component disabled (w = 0)."""
     df = _synthetic_train()
-    model_dir = tmp_path_factory.mktemp("models_hepa")
+    model_dir = tmp_path_factory.mktemp("models_w0")
     manifest = train_final(
-        df, groups=["kmer"], ks=TINY_KS, model_dir=model_dir, cells=["hepa"],
-        model_factory=make_gbm(max_iter=5, max_leaf_nodes=4, min_samples_leaf=2),
-        verbose=False,
+        df, groups=["kmer"], ks=TINY_KS, model_dir=model_dir,
+        model_factory=make_gbm(max_iter=80, max_leaf_nodes=16, min_samples_leaf=2),
+        pooled_factory=make_gbm(max_iter=80, max_leaf_nodes=16, min_samples_leaf=2),
+        w_common=0.0, verbose=False,
     )
     return {"df": df, "model_dir": model_dir, "manifest": manifest}
 
 
-def test_specialist_manifest_covers_one_cell(specialist):
-    m = specialist["manifest"]
-    assert list(m["cells"]) == ["hepa"]
-    assert m["specialist"] is True
-    # the hepa model is still fitted only on measured rows, as in the main task
-    assert m["cells"]["hepa"]["n_rows_dropped_unmeasured"] == 7
+def test_manifest_records_the_common_head(trained):
+    head = trained["manifest"]["common_head"]
+    assert head is not None
+    assert head["w"] == 0.4
+    assert set(head["head_files"]) == set(CELL_TYPES)
+    for cell in CELL_TYPES:
+        assert (trained["model_dir"] / head["head_files"][cell]).exists()
+        st = head["stats"][cell]
+        assert np.isfinite(st["mean"]) and st["sd"] > 0
+    # heads take the same wide matrix as the per-cell models
+    assert head["feature_columns"] == trained["manifest"]["feature_columns"]
+    assert head["stats_source"] in {"oof", "insample"}
+    assert np.isclose(head["mean_sd"],
+                      np.mean([head["stats"][c]["sd"] for c in CELL_TYPES]))
+    # heads saw only the actives
+    for cell in CELL_TYPES:
+        n_act = int((trained["df"][f"log2_{cell}"] > 0).sum())
+        assert head["n_actives_trained"][cell] == n_act
 
 
-def test_full_manifest_is_not_marked_specialist(trained):
-    assert trained["manifest"]["specialist"] is False
-    assert sorted(trained["manifest"]["cells"]) == sorted(CELL_TYPES)
+def test_common_component_is_identical_for_every_cell(trained, tmp_path):
+    """The whole point: block 4 cannot move, because every cell gets one shift."""
+    from src.metrics import score
+
+    src = _write_input(tmp_path / "in.csv", trained["df"])
+    manifest = load_manifest(trained["model_dir"])
+    models = load_models(manifest, trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+
+    shift = inference.common_component(X, models, manifest)
+    assert np.abs(shift.to_numpy()).max() > 1e-9, "the component must do something"
+    # one number per sequence, not one per (sequence, cell)
+    assert shift.shape == (len(X),)
+
+    with_common = inference.predict_log2(X, models, manifest, verbose=False)
+    alpha = manifest["ensemble"]["alpha"]
+    values = X.to_numpy(dtype=float)
+    base = pd.DataFrame(index=X.index, dtype=float)
+    for cell in CELL_TYPES:
+        sep = models["separate"][cell].predict(values)
+        pooled = models["pooled"].predict(inference._pooled_matrix(X, cell, manifest))
+        base[f"log2_{cell}"] = alpha * sep + (1 - alpha) * pooled
+
+    # the component genuinely changes the predictions ...
+    assert not np.allclose(with_common.to_numpy(), base.to_numpy())
+
+    # ... but leaves every pairwise difference alone, to floating-point noise
+    for a, b in [("mtubes", "tcell"), ("mtubes", "hepa"), ("tcell", "hepa")]:
+        np.testing.assert_allclose(
+            (with_common[f"log2_{a}"] - with_common[f"log2_{b}"]).to_numpy(),
+            (base[f"log2_{a}"] - base[f"log2_{b}"]).to_numpy(),
+            rtol=0, atol=1e-12)
+
+    # and the claim that actually matters: block 4 of the leaflet is unchanged.
+    # Exact equality is legitimate here only because the fixture's predictions
+    # carry no ties (see the note by TINY_KS).
+    truth = trained["df"][[f"log2_{c}" for c in CELL_TYPES]]
+    s_with = score(truth, with_common, verbose=False)
+    s_base = score(truth, base, verbose=False)
+    assert s_with["block4_discrimination"] == s_base["block4_discrimination"]
+    assert s_with["block4_pairs"] == s_base["block4_pairs"]
 
 
-def test_specialist_writes_only_its_own_rel_column(specialist, tmp_path):
-    src = _write_input(tmp_path / "bench.csv", specialist["df"], n=12)
-    out = run(src, tmp_path / "sub.csv", model_dir=specialist["model_dir"], verbose=False)
-    assert list(out.columns) == ["guid", "sequence", "rel_hepa"]
-    assert len(out) == 12
-    assert (out["rel_hepa"] > 0).all() and np.isfinite(out["rel_hepa"]).all()
+def test_w_zero_reproduces_the_previous_submission_bitwise(trained_w0, tmp_path):
+    """Insurance against a mistake in wiring the component in at all."""
+    head = trained_w0["manifest"]["common_head"]
+    assert head is None or float(head["w"]) == 0.0
+
+    src = _write_input(tmp_path / "in.csv", trained_w0["df"])
+    manifest = load_manifest(trained_w0["model_dir"])
+    models = load_models(manifest, trained_w0["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+
+    # what the ensemble alone produces, component bypassed entirely
+    values = X.to_numpy(dtype=float)
+    alpha = manifest["ensemble"]["alpha"]
+    expected = {}
+    for cell in CELL_TYPES:
+        sep = models["separate"][cell].predict(values)
+        pooled = models["pooled"].predict(inference._pooled_matrix(X, cell, manifest))
+        expected[cell] = alpha * sep + (1 - alpha) * pooled
+
+    got = inference.predict_log2(X, models, manifest, verbose=False)
+    for cell in CELL_TYPES:
+        np.testing.assert_array_equal(got[f"log2_{cell}"].to_numpy(), expected[cell])
+
+    out = run(src, tmp_path / "out.csv", model_dir=trained_w0["model_dir"],
+              verbose=False).set_index("guid")
+    for cell in CELL_TYPES:
+        np.testing.assert_array_equal(out[f"rel_{cell}"].to_numpy(),
+                                      np.exp2(expected[cell]))
 
 
-def test_specialist_matches_the_full_pipeline_on_that_cell(trained, specialist, tmp_path):
-    """Per-cell models are independent, so the specialist must reproduce the
-    full run's numbers for its own cell -- not merely come close."""
-    src = _write_input(tmp_path / "bench.csv", trained["df"], n=20)
-    full = run(src, tmp_path / "full.csv", model_dir=trained["model_dir"], verbose=False)
-    spec = run(src, tmp_path / "spec.csv", model_dir=specialist["model_dir"], verbose=False)
-    merged = full[["guid", "rel_hepa"]].merge(spec[["guid", "rel_hepa"]], on="guid",
-                                              suffixes=("_full", "_spec"))
-    assert len(merged) == 20
-    assert np.allclose(merged["rel_hepa_full"], merged["rel_hepa_spec"], rtol=0, atol=0)
+def test_head_column_order_is_checked_positionally(trained, tmp_path):
+    src = _write_input(tmp_path / "in.csv", trained["df"], n=4)
+    manifest = load_manifest(trained["model_dir"])
+    models = load_models(manifest, trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+
+    tampered = json.loads(json.dumps(manifest))
+    cols = tampered["common_head"]["feature_columns"]
+    cols[1], cols[2] = cols[2], cols[1]
+    with pytest.raises(ValueError, match="common-head feature columns"):
+        inference.common_component(X, models, tampered)
+
+    tampered2 = json.loads(json.dumps(manifest))
+    tampered2["common_head"]["feature_columns"] = cols[:-1]
+    with pytest.raises(ValueError, match="common-head feature columns"):
+        inference.common_component(X, models, tampered2)
 
 
-def test_unknown_cell_type_is_refused(tmp_path):
-    with pytest.raises(ValueError, match="unknown cell type"):
-        train_final(_synthetic_train(), groups=["kmer"], ks=TINY_KS,
-                    model_dir=tmp_path / "m", cells=["liver"], verbose=False)
+def test_separate_only_also_skips_the_common_component(trained, tmp_path):
+    src = _write_input(tmp_path / "in.csv", trained["df"])
+    manifest = load_manifest(trained["model_dir"])
+    models = load_models(manifest, trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+
+    only = inference.predict_log2(X, models, manifest, use_ensemble=False,
+                                  verbose=False)
+    for cell in CELL_TYPES:
+        np.testing.assert_allclose(
+            only[f"log2_{cell}"].to_numpy(),
+            models["separate"][cell].predict(X.to_numpy(dtype=float)))
 
 
-def test_empty_cell_list_is_refused(tmp_path):
-    with pytest.raises(ValueError, match="no cell types"):
-        train_final(_synthetic_train(), groups=["kmer"], ks=TINY_KS,
-                    model_dir=tmp_path / "m", cells=[], verbose=False)
+def test_missing_head_weights_raise(trained, tmp_path):
+    (tmp_path / "manifest.json").write_text(json.dumps(trained["manifest"]),
+                                            encoding="utf-8")
+    for name in ([f"model_{c}.joblib" for c in CELL_TYPES]
+                 + ["model_pooled.joblib"]):
+        (tmp_path / name).write_bytes((trained["model_dir"] / name).read_bytes())
+    with pytest.raises(FileNotFoundError, match="common head"):
+        load_models(trained["manifest"], tmp_path)
 
 
-def test_manifest_naming_an_unknown_cell_is_refused(specialist, tmp_path):
-    m = dict(specialist["manifest"])
-    m["cells"] = {"liver": {"model_file": "model_liver.joblib"}}
-    (tmp_path / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
-    with pytest.raises(ValueError, match="not in"):
-        load_models(load_manifest(tmp_path), tmp_path)
+def test_bad_sd_in_the_manifest_is_refused(trained, tmp_path):
+    src = _write_input(tmp_path / "in.csv", trained["df"], n=3)
+    manifest = load_manifest(trained["model_dir"])
+    models = load_models(manifest, trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+    broken = json.loads(json.dumps(manifest))
+    broken["common_head"]["stats"]["tcell"]["sd"] = 0.0
+    with pytest.raises(ValueError, match="non-positive sd"):
+        inference.common_component(X, models, broken)
 
 
-def test_submission_cols_keeps_the_leaflet_order():
-    assert inference.submission_cols(CELL_TYPES) == SUBMISSION_COLS
-    assert inference.submission_cols(["hepa"]) == ["guid", "sequence", "rel_hepa"]
-    # order follows the leaflet, not the order the cells were handed in
-    assert inference.submission_cols(["hepa", "mtubes"]) == \
-        ["guid", "sequence", "rel_mtubes", "rel_hepa"]
+def test_train_final_rejects_a_negative_w_common():
+    df = _synthetic_train(n=20)
+    with pytest.raises(ValueError, match="w_common"):
+        train_final(df, groups=["kmer"], ks=(1,), model_dir=None, w_common=-0.5)
