@@ -9,3 +9,6 @@ data/processed/oof/
 
 # trained weights: binary, large, and reproduced by `python train_final.py`
 models/
+# cached embeddings and the export for Colab
+data/features/
+sequences_for_embeddings.csv

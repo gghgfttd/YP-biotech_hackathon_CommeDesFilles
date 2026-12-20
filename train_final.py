@@ -16,8 +16,9 @@ written next to the weights in models/manifest.json -- feature configuration,
 the exact column order, row counts and library versions.
 
 Usage:
-    python train_final.py                       # defaults: the best GBM run
-    python train_final.py --model-dir models/ --groups kmer --ks 1 2 3 4 5
+    python train_final.py                       # ensemble: per-cell + pooled
+    python train_final.py --separate-only       # fallback: per-cell models only
+    python train_final.py --alpha 0.4           # other ensemble weight
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from src.config import CELL_TYPES, PROJECT_ROOT, TRAIN_TSV
 from src.cv import check_feature_frame, load_train
 from src.features import build_features
 from src.models import make_gbm
+from src.pooled import CELL_COLS, build_long
 
 #: where the weights and the manifest go
 MODEL_DIR = PROJECT_ROOT / "models"
@@ -48,6 +50,22 @@ MANIFEST_NAME = "manifest.json"
 #: beyond the seed-to-seed spread, so the default stays at k-mers alone.
 DEFAULT_GROUPS = ("kmer",)
 DEFAULT_KS = (1, 2, 3, 4, 5)
+
+#: weight of the three separate models in the ensemble; the pooled model gets
+#: the rest. 06_pooled.ipynb swept this on out-of-fold predictions: the blend
+#: beats either component on its own (35.82 at alpha = 0.4, 35.80 at 0.5, against
+#: 35.07 for the separate models and 35.25 for the pooled one, threshold 0.51).
+#: 0.5 rather than the measured optimum 0.4 on purpose -- the curve is flat
+#: between them, and the midpoint is not a tuned parameter, so it cannot be
+#: over-fitted to the training folds.
+DEFAULT_ALPHA = 0.5
+
+POOLED_MODEL_FILE = "model_pooled.joblib"
+
+#: the pooled model carries three tasks at once, so it needs more capacity than
+#: the per-cell models; with make_gbm's defaults it scores significantly WORSE
+#: than three separate models (34.01 against 35.07).
+POOLED_OVERRIDES = {"max_iter": 600, "max_leaf_nodes": 31}
 
 
 def model_filename(cell: str) -> str:
@@ -72,16 +90,33 @@ def train_final(df: pd.DataFrame,
                 ks=DEFAULT_KS,
                 model_dir: Path | None = None,
                 model_factory=None,
+                pooled_factory=None,
+                alpha: float = DEFAULT_ALPHA,
+                pooled: bool = True,
                 verbose: bool = True) -> dict:
     """Fit one model per cell type on all measured rows and write models/.
 
     `df` is the training table indexed by guid, carrying `sequence` and the
     three log2 targets. Returns the manifest that was written.
+
+    Two components are fitted:
+
+    * three per-cell models, each on every row where that cell was measured;
+    * one pooled model in the long format -- a row per (sequence, cell), the
+      cell type one-hot encoded -- fitted on all 4970 measurements at once.
+
+    inference.py averages them with `alpha`. Pass pooled=False to train only
+    the three separate models, which reproduces the earlier single-component
+    behaviour exactly.
     """
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError(f"alpha must be in [0, 1], got {alpha}")
     model_dir = Path(model_dir) if model_dir is not None else MODEL_DIR
     model_dir.mkdir(parents=True, exist_ok=True)
     groups, ks = list(groups), list(ks)
     model_factory = model_factory if model_factory is not None else make_gbm()
+    pooled_factory = (pooled_factory if pooled_factory is not None
+                      else make_gbm(**POOLED_OVERRIDES))
 
     if "sequence" not in df.columns:
         raise ValueError("training table has no `sequence` column")
@@ -134,6 +169,45 @@ def train_final(df: pd.DataFrame,
                   f"({n_dropped} dropped, {cells[cell]['n_active']} active)  "
                   f"-> {path.name}  ({seconds:.1f}s)")
 
+    ensemble = None
+    if pooled:
+        # long format: one row per (sequence, cell) that was actually measured
+        X_long, meta = build_long(X, df)
+        t0 = time.perf_counter()
+        pooled_model = pooled_factory()
+        pooled_model.fit(X_long.to_numpy(dtype=float),
+                         meta["y"].to_numpy(dtype=float))
+        pooled_seconds = time.perf_counter() - t0
+        t_fit_total += pooled_seconds
+        joblib.dump(pooled_model, model_dir / POOLED_MODEL_FILE)
+
+        ensemble = {
+            "alpha": float(alpha),
+            "note": ("final = alpha * per-cell model + (1 - alpha) * pooled model, "
+                     "on log2 before converting to the submitted ratio"),
+            "pooled_model_file": POOLED_MODEL_FILE,
+            "pooled_model": {
+                "name": getattr(pooled_factory, "model_name", None),
+                "params": getattr(pooled_factory, "params", None),
+            },
+            # wide features PLUS the one-hot cell columns, in this exact order
+            "pooled_feature_columns": list(X_long.columns),
+            "n_pooled_features": int(X_long.shape[1]),
+            "cell_columns": list(CELL_COLS),
+            "n_rows_trained": int(len(X_long)),
+            "rows_per_cell": {c: int((meta["cell"] == c).sum()) for c in CELL_TYPES},
+            "seconds": round(pooled_seconds, 1),
+        }
+        if verbose:
+            print(f"  pooled  fitted on {len(X_long):5} long rows x "
+                  f"{X_long.shape[1]} cols -> {POOLED_MODEL_FILE}  "
+                  f"({pooled_seconds:.1f}s)")
+            print(f"  ensemble: alpha = {alpha} "
+                  f"(per-cell {alpha:.2f} / pooled {1 - alpha:.2f})")
+    elif verbose:
+        print("  pooled model SKIPPED (--separate-only): "
+              "inference will use the three per-cell models alone")
+
     manifest = {
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "train_rows": int(len(df)),
@@ -144,6 +218,7 @@ def train_final(df: pd.DataFrame,
         "feature_columns": list(X.columns),
         "model": {"name": model_name, "params": model_params},
         "cells": cells,
+        "ensemble": ensemble,
         "versions": _versions(),
     }
     (model_dir / MANIFEST_NAME).write_text(
@@ -167,11 +242,18 @@ def main(argv=None) -> int:
                     help="feature groups to build (default: kmer)")
     ap.add_argument("--ks", type=int, nargs="+", default=list(DEFAULT_KS),
                     help="k-mer sizes (default: 1 2 3 4 5)")
+    ap.add_argument("--alpha", type=float, default=DEFAULT_ALPHA,
+                    help=f"weight of the per-cell models in the ensemble "
+                         f"(default: {DEFAULT_ALPHA}; 1.0 = per-cell only)")
+    ap.add_argument("--separate-only", action="store_true",
+                    help="train only the three per-cell models, no pooled model; "
+                         "the fallback if anything goes wrong with the ensemble")
     a = ap.parse_args(argv)
 
     df = load_train(a.train)
     print(f"train: {len(df)} rows from {a.train}")
-    train_final(df, groups=a.groups, ks=a.ks, model_dir=a.model_dir)
+    train_final(df, groups=a.groups, ks=a.ks, model_dir=a.model_dir,
+                alpha=a.alpha, pooled=not a.separate_only)
     return 0
 
 

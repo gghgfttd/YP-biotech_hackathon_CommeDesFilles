@@ -54,8 +54,10 @@ def _synthetic_train(n: int = 60, seed: int = 0) -> pd.DataFrame:
 
     frame = pd.DataFrame({"sequence": seqs}, index=pd.Index(guids, name="guid"))
     gc = np.array([(s.count("G") + s.count("C")) / len(s) for s in seqs])
+    # offsets -1 / 0 / +1 keep the three cells straddling zero, so a blended
+    # prediction still has both signs and "ratios, not logarithms" stays testable
     for k, cell in enumerate(CELL_TYPES):
-        frame[f"log2_{cell}"] = 4.0 * gc - 2.0 + 0.3 * rng.normal(size=n) + k
+        frame[f"log2_{cell}"] = 4.0 * gc - 2.0 + 0.3 * rng.normal(size=n) + (k - 1)
     # informative missingness, as in the real table (88 rows without hepa)
     frame.loc[frame.index[:7], "log2_hepa"] = np.nan
     return frame
@@ -69,7 +71,21 @@ def trained(tmp_path_factory):
     manifest = train_final(
         df, groups=["kmer"], ks=TINY_KS, model_dir=model_dir,
         model_factory=make_gbm(max_iter=5, max_leaf_nodes=4, min_samples_leaf=2),
+        pooled_factory=make_gbm(max_iter=6, max_leaf_nodes=6, min_samples_leaf=2),
         verbose=False,
+    )
+    return {"df": df, "model_dir": model_dir, "manifest": manifest}
+
+
+@pytest.fixture(scope="module")
+def trained_separate(tmp_path_factory):
+    """A model directory trained with --separate-only: no pooled model at all."""
+    df = _synthetic_train()
+    model_dir = tmp_path_factory.mktemp("models_sep")
+    manifest = train_final(
+        df, groups=["kmer"], ks=TINY_KS, model_dir=model_dir,
+        model_factory=make_gbm(max_iter=5, max_leaf_nodes=4, min_samples_leaf=2),
+        pooled=False, verbose=False,
     )
     return {"df": df, "model_dir": model_dir, "manifest": manifest}
 
@@ -120,8 +136,9 @@ def test_output_is_ratios_not_logarithms(trained, tmp_path):
 
     got = out.set_index("guid")
     any_negative_log2 = False
+    expected_log2 = inference.predict_log2(X, models, manifest, verbose=False)
     for cell in CELL_TYPES:
-        log2 = models[cell].predict(X.to_numpy(dtype=float))
+        log2 = expected_log2[f"log2_{cell}"].to_numpy()
         assert np.allclose(got[f"rel_{cell}"].to_numpy(), np.exp2(log2))
         assert np.allclose(np.log2(got[f"rel_{cell}"].to_numpy()), log2)
         # the raw log2 values are NOT what was written
@@ -184,8 +201,10 @@ def test_run_fails_loudly_on_a_broken_model(trained, tmp_path, monkeypatch):
         def predict(self, X):
             return np.full(len(X), np.nan)
 
-    monkeypatch.setattr(inference, "load_models",
-                        lambda manifest, model_dir=None: {c: NaNModel() for c in CELL_TYPES})
+    monkeypatch.setattr(
+        inference, "load_models",
+        lambda manifest, model_dir=None: {
+            "separate": {c: NaNModel() for c in CELL_TYPES}, "pooled": None})
     src = _write_input(tmp_path / "in.csv", trained["df"], n=5)
     out = tmp_path / "must_not_exist.csv"
     with pytest.raises(ValueError, match="NaN"):
@@ -344,3 +363,109 @@ def test_missing_weights_raise(trained, tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+# --- the ensemble ------------------------------------------------------------
+
+def test_manifest_records_the_ensemble(trained):
+    ens = trained["manifest"]["ensemble"]
+    assert ens is not None
+    assert ens["alpha"] == 0.5
+    assert ens["pooled_model_file"] == "model_pooled.joblib"
+    assert (trained["model_dir"] / ens["pooled_model_file"]).exists()
+    # long-format columns = wide features + the three one-hot cell columns
+    wide = trained["manifest"]["feature_columns"]
+    assert ens["pooled_feature_columns"][:len(wide)] == wide
+    assert ens["pooled_feature_columns"][len(wide):] == ens["cell_columns"]
+    assert ens["cell_columns"] == [f"cell_{c}" for c in CELL_TYPES]
+    # one long row per measurement, nothing imputed
+    assert ens["n_rows_trained"] == sum(ens["rows_per_cell"].values())
+    assert ens["rows_per_cell"]["hepa"] < ens["rows_per_cell"]["mtubes"]
+
+
+def test_prediction_is_the_average_of_both_components(trained, tmp_path):
+    """final log2 must be exactly alpha*per-cell + (1-alpha)*pooled."""
+    src = _write_input(tmp_path / "in.csv", trained["df"])
+    manifest = load_manifest(trained["model_dir"])
+    models = load_models(manifest, trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+
+    blended = inference.predict_log2(X, models, manifest, verbose=False)
+    alpha = manifest["ensemble"]["alpha"]
+
+    for cell in CELL_TYPES:
+        sep = models["separate"][cell].predict(X.to_numpy(dtype=float))
+        pooled = models["pooled"].predict(
+            inference._pooled_matrix(X, cell, manifest))
+        assert np.allclose(blended[f"log2_{cell}"].to_numpy(),
+                           alpha * sep + (1 - alpha) * pooled)
+        # the blend is genuinely different from either component
+        assert not np.allclose(blended[f"log2_{cell}"].to_numpy(), sep)
+        assert not np.allclose(blended[f"log2_{cell}"].to_numpy(), pooled)
+
+
+def test_pooled_matrix_marks_the_right_cell(trained, tmp_path):
+    src = _write_input(tmp_path / "in.csv", trained["df"], n=4)
+    manifest = load_manifest(trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+    n_wide = len(manifest["feature_columns"])
+
+    for i, cell in enumerate(CELL_TYPES):
+        M = inference._pooled_matrix(X, cell, manifest)
+        assert M.shape == (len(X), manifest["ensemble"]["n_pooled_features"])
+        onehot = M[:, n_wide:]
+        assert (onehot.sum(axis=1) == 1).all()
+        assert (onehot[:, i] == 1).all()
+        np.testing.assert_allclose(M[:, :n_wide], X.to_numpy(dtype=float))
+
+
+def test_separate_only_skips_the_pooled_model(trained, tmp_path):
+    """The fallback must reproduce the per-cell models exactly."""
+    src = _write_input(tmp_path / "in.csv", trained["df"])
+    manifest = load_manifest(trained["model_dir"])
+    models = load_models(manifest, trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+
+    only = inference.predict_log2(X, models, manifest, use_ensemble=False,
+                                  verbose=False)
+    for cell in CELL_TYPES:
+        sep = models["separate"][cell].predict(X.to_numpy(dtype=float))
+        np.testing.assert_allclose(only[f"log2_{cell}"].to_numpy(), sep)
+
+    ens_out = run(src, tmp_path / "e.csv", model_dir=trained["model_dir"],
+                  verbose=False)
+    sep_out = run(src, tmp_path / "s.csv", model_dir=trained["model_dir"],
+                  use_ensemble=False, verbose=False)
+    assert list(ens_out.columns) == list(sep_out.columns) == SUBMISSION_COLS
+    assert not np.allclose(ens_out[REL_COLS].to_numpy(),
+                           sep_out[REL_COLS].to_numpy())
+
+
+def test_separate_only_training_produces_no_ensemble(trained_separate, tmp_path):
+    """pooled=False must leave a usable, ensemble-free model directory."""
+    assert trained_separate["manifest"]["ensemble"] is None
+    assert not (trained_separate["model_dir"] / "model_pooled.joblib").exists()
+
+    src = _write_input(tmp_path / "in.csv", trained_separate["df"], n=8)
+    out = run(src, tmp_path / "out.csv", model_dir=trained_separate["model_dir"],
+              verbose=False)
+    assert list(out.columns) == SUBMISSION_COLS
+    assert (out[REL_COLS].to_numpy() > 0).all()
+    assert np.isfinite(out[REL_COLS].to_numpy()).all()
+
+
+def test_missing_pooled_weights_raise_a_useful_error(trained, tmp_path):
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(trained["manifest"]), encoding="utf-8")
+    for cell in CELL_TYPES:
+        (tmp_path / f"model_{cell}.joblib").write_bytes(
+            (trained["model_dir"] / f"model_{cell}.joblib").read_bytes())
+    with pytest.raises(FileNotFoundError, match="separate-only"):
+        load_models(trained["manifest"], tmp_path)
+
+
+def test_train_final_rejects_a_bad_alpha():
+    df = _synthetic_train(n=20)
+    for bad in (-0.1, 1.5):
+        with pytest.raises(ValueError, match="alpha"):
+            train_final(df, groups=["kmer"], ks=(1,), model_dir=None, alpha=bad)

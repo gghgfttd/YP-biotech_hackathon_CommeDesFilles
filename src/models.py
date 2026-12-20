@@ -20,12 +20,12 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from src.config import CELL_TYPES, DATA_DIR, RANDOM_STATE, TARGETS
+from src.config import ACTIVITY_THRESHOLD, CELL_TYPES, DATA_DIR, RANDOM_STATE, TARGETS
 from src.cv import cross_validate, make_folds
 from src.metrics import MAX_SCORE, PAIRS, W_BLOCK4_TOTAL, score, score_by_family
 
@@ -79,6 +79,72 @@ def make_ridge(**overrides):
 
     factory.params = params
     factory.model_name = "StandardScaler+Ridge"
+    return factory
+
+
+class ActivityProbability:
+    """HistGradientBoostingClassifier wrapped to look like a regressor to cross_validate.
+
+    The project's tables hold log2 activities, and the leaflet defines "active"
+    as log2 > 0 on the MEASURED value. This wrapper binarises the target itself,
+    so the same `df` and the same cross_validate call serve both the regressor
+    and the classifier, on exactly the same folds.
+
+    `predict` returns P(active) rather than a hard 0/1 label: the gated
+    construction needs a continuous score, and a hard label would throw away the
+    ordering that blocks 1 and 4 are scored on.
+
+    Probabilities are deliberately NOT calibrated. Blocks 1, 2 and 4 are rank
+    based, so any monotone recalibration leaves them unchanged; it would only
+    matter through the gate term, and tuning lambda already covers that.
+    """
+
+    def __init__(self, threshold: float = ACTIVITY_THRESHOLD, **params):
+        self.threshold = float(threshold)
+        self.params = dict(params)
+        self.clf = HistGradientBoostingClassifier(**params)
+
+    def fit(self, X, y, sample_weight=None):
+        labels = np.asarray(y, dtype=float) > self.threshold
+        seen = np.unique(labels)
+        if len(seen) < 2:
+            # a fold with one class only: predict that class's probability flat,
+            # rather than letting sklearn raise deep inside the fit
+            self.constant_ = float(seen[0])
+            return self
+        self.constant_ = None
+        if sample_weight is None:
+            self.clf.fit(X, labels)
+        else:
+            self.clf.fit(X, labels, sample_weight=sample_weight)
+        return self
+
+    def predict(self, X):
+        """P(active), as a float array."""
+        if self.constant_ is not None:
+            return np.full(len(X), self.constant_, dtype=float)
+        return self.clf.predict_proba(X)[:, 1]
+
+    def predict_proba(self, X):
+        p = self.predict(X)
+        return np.column_stack([1.0 - p, p])
+
+
+def make_gbm_classifier(**overrides):
+    """Factory for the activity classifier, on the SAME parameters as make_gbm.
+
+    Keeping the hyper-parameters identical to the regressor's is what makes the
+    comparison in 05_gated.ipynb honest: any difference between the two halves
+    comes from the task, not from one of them being tuned harder.
+    """
+    params = {**GBM_DEFAULTS, **overrides}
+    threshold = params.pop("threshold", ACTIVITY_THRESHOLD)
+
+    def factory():
+        return ActivityProbability(threshold=threshold, **params)
+
+    factory.params = {**params, "threshold": threshold}
+    factory.model_name = "HistGradientBoostingClassifier->P(active)"
     return factory
 
 
@@ -206,7 +272,6 @@ def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
     The CSV is APPENDED to, never overwritten, so experiments accumulate.
     """
     targets = list(targets) if targets is not None else list(TARGETS)
-    experiments_csv = Path(experiments_csv) if experiments_csv is not None else EXPERIMENTS_CSV
 
     model_name, params = _factory_description(model_factory)
     if verbose:
@@ -216,6 +281,37 @@ def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
     oof = cross_validate(model_factory, features_df, df, targets=targets,
                          sample_weight=sample_weight, verbose=verbose)
     seconds = time.perf_counter() - t0
+
+    return record_experiment(
+        name, oof, df, targets=targets, model_name=model_name, params=params,
+        n_features=int(features_df.shape[1]), seconds=seconds, seed=seed,
+        experiments_csv=experiments_csv, target_family=target_family,
+        save_predictions=save_predictions, oof_dir=oof_dir, extra=extra,
+        verbose=verbose,
+    )
+
+
+def record_experiment(name: str, oof: pd.DataFrame, df: pd.DataFrame,
+                      targets=None, model_name: str = "", params: dict | None = None,
+                      n_features: int = 0, seconds: float = float("nan"),
+                      seed=RANDOM_STATE,
+                      experiments_csv: Path | None = None,
+                      target_family: str = "Picornaviridae",
+                      save_predictions: bool = True,
+                      oof_dir: Path | None = None,
+                      extra: dict | None = None,
+                      verbose: bool = True) -> dict:
+    """Score an out-of-fold frame that already exists and append one CSV row.
+
+    This is the half of run_experiment that does not fit anything. It exists so
+    a construction built FROM saved out-of-fold predictions -- the gated
+    predictor of 05_gated.ipynb sweeps lambda over frozen p and r -- can be
+    scored and recorded without refitting a single model. run_experiment is now
+    "cross_validate, then record_experiment", so both paths write identical rows.
+    """
+    targets = list(targets) if targets is not None else list(TARGETS)
+    experiments_csv = Path(experiments_csv) if experiments_csv is not None else EXPERIMENTS_CSV
+    params = dict(params) if params else {}
 
     oof_full = _pad_to_all_targets(oof)
     y_true = df[list(TARGETS)]
@@ -238,10 +334,10 @@ def run_experiment(name: str, model_factory, features_df: pd.DataFrame,
         "targets": ",".join(targets),
         "n_targets": len(targets),
         "partial": partial,
-        "n_features": int(features_df.shape[1]),
+        "n_features": int(n_features),
         "n_rows": int(len(df)),
         "seed": seed,
-        "seconds": round(seconds, 1),
+        "seconds": round(float(seconds), 1),
         "block1": res["block1_accuracy"],
         "block2": res["block2_rank"],
         "block3": res["block3_magnitude"],

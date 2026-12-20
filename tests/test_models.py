@@ -288,3 +288,100 @@ def test_run_experiment_records_the_extra_column():
         assert list(table["w_active"]) == [4.0, 1.0]
         assert list(table["name"]) == ["weighted", "control"]
     print("  ok: the w column is recorded in experiments.csv")
+
+
+# ------------------------------------------------------------ gated construction
+
+def test_classifier_shares_make_gbm_hyperparameters():
+    """The honest-comparison requirement: same knobs as the regressor."""
+    from src.models import make_gbm, make_gbm_classifier
+
+    clf = make_gbm_classifier()
+    reg = make_gbm()
+    assert {k: v for k, v in clf.params.items() if k != "threshold"} == reg.params
+    assert clf.params["threshold"] == 0.0
+    print("  ok: classifier and regressor share every hyper-parameter")
+
+
+def test_activity_probability_binarises_and_returns_probabilities():
+    from src.models import make_gbm_classifier
+
+    rng = np.random.default_rng(0)
+    n = 200
+    X = rng.normal(size=(n, 4))
+    # log2 target, not a label: the wrapper must binarise it itself
+    y = X[:, 0] * 2.0 + rng.normal(scale=0.3, size=n)
+
+    model = make_gbm_classifier(max_iter=10, max_leaf_nodes=4)()
+    model.fit(X, y)
+    p = model.predict(X)
+
+    assert p.shape == (n,)
+    assert ((p >= 0) & (p <= 1)).all(), "predict must return probabilities"
+    assert not set(np.unique(p)) <= {0.0, 1.0}, "hard labels would lose the ordering"
+    # the probability must track the label it was given
+    labels = y > 0
+    assert p[labels].mean() > p[~labels].mean()
+    np.testing.assert_allclose(model.predict_proba(X)[:, 1], p)
+    print("  ok: ActivityProbability binarises log2 > 0 and returns P(active)")
+
+
+def test_activity_probability_survives_a_single_class_fold():
+    from src.models import make_gbm_classifier
+
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(40, 3))
+    y = np.full(40, -2.0)              # nothing is active
+    model = make_gbm_classifier(max_iter=5)()
+    model.fit(X, y)
+    p = model.predict(X)
+    assert (p == 0.0).all(), "a fold with no actives must predict P(active) = 0"
+    print("  ok: single-class fold handled without raising")
+
+
+def test_record_experiment_matches_run_experiment():
+    """The refactor must leave run_experiment's row byte-for-byte reproducible."""
+    from src.cv import cross_validate
+    from src.models import record_experiment
+
+    df = make_synthetic(seed=7)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        folded = make_folds(df, folds_csv=tmp / "folds.csv")
+        feats = pd.DataFrame({"f0": np.zeros(len(folded))}, index=folded.index)
+
+        a = run_experiment("viacv", MedianBaseline, feats, folded,
+                           experiments_csv=tmp / "a.csv", oof_dir=tmp / "oof",
+                           verbose=False)
+        oof = cross_validate(MedianBaseline, feats, folded, verbose=False)
+        b = record_experiment("viaoof", oof, folded, n_features=1,
+                              experiments_csv=tmp / "b.csv", oof_dir=tmp / "oof",
+                              verbose=False)
+
+        for key in BLOCK_COLS + ["mtubes_spearman", "hepa_rmse", "block4_rho_bar"]:
+            assert (a[key] == b[key]) or (np.isnan(a[key]) and np.isnan(b[key])), key
+        assert list(pd.read_csv(tmp / "a.csv").columns) == \
+               list(pd.read_csv(tmp / "b.csv").columns)
+    print("  ok: scoring an existing OOF frame reproduces run_experiment's row")
+
+
+def test_record_experiment_writes_the_lambda_column():
+    from src.cv import cross_validate
+    from src.models import record_experiment
+
+    df = make_synthetic(seed=8)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        folded = make_folds(df, folds_csv=tmp / "folds.csv")
+        feats = pd.DataFrame({"f0": np.zeros(len(folded))}, index=folded.index)
+        oof = cross_validate(MedianBaseline, feats, folded, verbose=False)
+        csv = tmp / "exp.csv"
+
+        for lam in (0.0, 2.0):
+            record_experiment(f"gated_l{lam}", oof, folded, n_features=1,
+                              experiments_csv=csv, oof_dir=tmp / "oof",
+                              extra={"lambda_gate": lam}, verbose=False)
+
+        table = pd.read_csv(csv)
+        assert list(table["lambda_gate"]) == [0.0, 2.0]
+    print("  ok: lambda_gate recorded in experiments.csv without refitting")
