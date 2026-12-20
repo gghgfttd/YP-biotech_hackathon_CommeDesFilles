@@ -182,3 +182,25 @@ def test_submission_cols_keeps_the_leaflet_order():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_require_specialist_refuses_a_full_model_directory(full, specialist, tmp_path):
+    """Guards against pointing the bonus script at models/ by mistake."""
+    with pytest.raises(ValueError, match="require-specialist"):
+        load_specialist_models(full["manifest"], full["model_dir"],
+                               require_specialist=True)
+    # a real specialist is still accepted
+    models = load_specialist_models(specialist["manifest"], specialist["model_dir"],
+                                    require_specialist=True)
+    assert set(models) == {"hepa"}
+
+
+def test_require_specialist_is_off_by_default(full, tmp_path):
+    """Without the flag a full directory is still allowed, as before."""
+    src = _write_input(tmp_path / "b.csv", full["df"], n=6)
+    out = run(src, tmp_path / "o.csv", model_dir=full["model_dir"], verbose=False)
+    assert list(out.columns) == ["guid", "sequence",
+                                 "rel_mtubes", "rel_tcell", "rel_hepa"]
+    with pytest.raises(ValueError, match="require-specialist"):
+        run(src, tmp_path / "o2.csv", model_dir=full["model_dir"],
+            require_specialist=True, verbose=False)

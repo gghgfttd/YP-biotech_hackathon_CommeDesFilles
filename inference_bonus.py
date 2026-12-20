@@ -2,7 +2,7 @@
 
     python train_final.py --cells hepa --model-dir models_hepa/
     python inference_bonus.py --input benchmark.csv --output hepa.csv \\
-        --model-dir models_hepa/
+        --model-dir models_hepa/ --require-specialist
 
 This is deliberately a separate entry point. inference.py carries the main
 submission -- the per-cell/pooled ensemble, the shared cross-cell component and
@@ -55,7 +55,8 @@ def submission_cols(cells) -> list[str]:
     return [ID_COL, SEQ_COL] + [f"rel_{c}" for c in ordered]
 
 
-def load_specialist_models(manifest: dict, model_dir: Path | None = None) -> dict:
+def load_specialist_models(manifest: dict, model_dir: Path | None = None,
+                          require_specialist: bool = False) -> dict:
     """Load whichever per-cell models the manifest covers, one or more.
 
     Unlike inference.load_models this does NOT insist on all three: covering a
@@ -75,6 +76,14 @@ def load_specialist_models(manifest: dict, model_dir: Path | None = None) -> dic
         raise ValueError(
             f"manifest covers no known cell type; it lists {sorted(manifest['cells'])} "
             f"and the known types are {list(CELL_TYPES)}"
+        )
+    if require_specialist and len(covered) == len(CELL_TYPES):
+        raise ValueError(
+            f"--require-specialist was given but {model_dir} holds the full "
+            f"{len(CELL_TYPES)}-cell model, so this would write a complete "
+            "submission from the bonus script. Train a specialist with "
+            "`train_final.py --cells <cell> --model-dir <dir>`, or drop the flag "
+            "to predict all three columns deliberately."
         )
 
     models = {}
@@ -105,10 +114,12 @@ def predict_rel(X: pd.DataFrame, models: dict) -> pd.DataFrame:
 
 
 def run(input_csv: Path, output_csv: Path,
-        model_dir: Path | None = None, verbose: bool = True) -> pd.DataFrame:
+        model_dir: Path | None = None, require_specialist: bool = False,
+        verbose: bool = True) -> pd.DataFrame:
     """Read, predict, validate, write the specialist submission."""
     manifest = load_manifest(model_dir)
-    models = load_specialist_models(manifest, model_dir)
+    models = load_specialist_models(manifest, model_dir,
+                                    require_specialist=require_specialist)
 
     frame = read_input(input_csv)
     if verbose:
@@ -145,9 +156,14 @@ def main(argv=None) -> int:
                     help="where to write the specialist submission CSV")
     ap.add_argument("--model-dir", type=Path, default=MODEL_DIR,
                     help="directory holding the specialist's manifest.json and weights")
+    ap.add_argument("--require-specialist", action="store_true",
+                    help="refuse a model directory that covers all three cell "
+                         "types; guards against pointing this script at models/ "
+                         "and silently writing a full submission")
     a = ap.parse_args(argv)
 
-    run(a.input, a.output, model_dir=a.model_dir)
+    run(a.input, a.output, model_dir=a.model_dir,
+        require_specialist=a.require_specialist)
     return 0
 
 
