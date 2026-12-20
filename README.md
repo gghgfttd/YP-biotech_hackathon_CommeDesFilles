@@ -121,6 +121,7 @@ family, taxonomy` (**лише для аналізу, ніколи як озна�
 ├── train_final.py              # фінальні моделі на всьому train -> models/
 ├── inference.py                # ОСНОВНИЙ сабмішн: models/ + CSV -> три rel_* колонки
 ├── inference_bonus.py          # БОНУС: спеціаліст на одній клітині -> одна rel_ колонка
+├── requirements.txt            # закріплені версії pip (дзеркало секції pip: з environment.yml)
 └── environment.yml
 ```
 
@@ -193,7 +194,7 @@ python -m pytest tests/ -q          # 164 тести, 0 skipped
 ### Тренування фінальних моделей
 
 ```bash
-python train_final.py                      # ~9 хв: усі чотири складові
+python train_final.py                      # 6-10 хв залежно від машини: усі чотири складові
 python train_final.py --separate-only      # запасний варіант: лише 3 per-cell моделі
 python train_final.py --no-common --no-calibration
 python train_final.py --cells hepa --model-dir models_hepa/   # бонусний спеціаліст
@@ -235,7 +236,14 @@ python inference.py --input benchmark.csv --output submission.csv --separate-onl
 ```
 
 Читає лише `guid` і `sequence`, нічого не тренує, не покладається ні на порядок,
-ні на кількість рядків. Порядок дій:
+ні на кількість рядків.
+
+> `data/results/submission_template.csv` подавати на `--input` **не можна**: він
+> порожній (271 рядок без жодного `guid`). У цьому випадку `inference.py` не
+> кидає traceback, а друкує одну фразу й виходить з кодом 2 — треба підставити
+> файл бенчмарку із заповненими `guid` і `sequence`.
+
+Порядок дій:
 
 ```
 log2 = alpha · per-cell + (1 − alpha) · pooled      # alpha = 0.5

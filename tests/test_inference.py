@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
 import inference
 from inference import (
     SUBMISSION_COLS,
+    BlankTemplateError,
     build_matrix,
     load_manifest,
     load_models,
@@ -279,6 +280,24 @@ def test_missing_sequence_value_raises(tmp_path):
     pd.DataFrame({"guid": ["a", "b"], "sequence": ["ACGTACGT", None]}).to_csv(path, index=False)
     with pytest.raises(ValueError, match="missing sequence"):
         read_input(path)
+
+
+def test_blank_template_is_a_message_not_a_traceback(tmp_path, capsys):
+    """The shipped submission_template.csv: rows, but no guid anywhere."""
+    path = tmp_path / "submission_template.csv"
+    pd.DataFrame({"guid": [None, None, None], "sequence": [None, None, None],
+                  "rel_mtubes": [None] * 3}).to_csv(path, index=False)
+
+    with pytest.raises(BlankTemplateError) as e:
+        read_input(path)
+    assert "blank" in str(e.value) and "benchmark" in str(e.value)
+
+    # main() answers it with one sentence on stderr and a non-zero exit code
+    code = inference.main(["--input", str(path), "--output", str(tmp_path / "out.csv")])
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "blank" in err and "traceback" not in err.lower()
+    assert not (tmp_path / "out.csv").exists()
 
 
 def test_empty_file_raises(tmp_path):

@@ -58,6 +58,16 @@ SUBMISSION_COLS = [ID_COL, SEQ_COL] + [f"rel_{c}" for c in CELL_TYPES]
 MAX_EXAMPLES = 5
 
 
+class BlankTemplateError(ValueError):
+    """The input has rows but not a single guid -- the blank submission template.
+
+    Kept separate from the other input errors so main() can answer it with one
+    plain sentence instead of a traceback: it is the one failure a first-time
+    user hits by pointing --input at data/results/submission_template.csv, which
+    ships empty.
+    """
+
+
 def _examples(values, n: int = MAX_EXAMPLES) -> str:
     vals = list(values)
     shown = ", ".join(repr(v) for v in vals[:n])
@@ -161,6 +171,12 @@ def read_input(path: Path) -> pd.DataFrame:
         raise ValueError(f"{path} has no data rows")
 
     bad_guid = frame[ID_COL].isna()
+    if bad_guid.all():
+        raise BlankTemplateError(
+            f"{path} is blank: {len(frame)} row(s) and not one {ID_COL}. This is "
+            f"the empty submission template -- point --input at the benchmark CSV "
+            f"with {ID_COL} and {SEQ_COL} filled in."
+        )
     if bad_guid.any():
         raise ValueError(f"{path}: {int(bad_guid.sum())} row(s) have a missing {ID_COL}")
 
@@ -460,12 +476,14 @@ def run(input_csv: Path, output_csv: Path,
         model_dir: Path | None = None, use_ensemble: bool = True,
         verbose: bool = True) -> pd.DataFrame:
     """Read, predict, validate, write. Returns the submission frame."""
-    manifest = load_manifest(model_dir)
-    models = load_models(manifest, model_dir)
-
+    # the input is checked BEFORE the weights are loaded: a blank template or a
+    # malformed CSV should fail in a second, not after unpickling every model
     frame = read_input(input_csv)
     if verbose:
         print(f"input: {len(frame)} row(s) from {input_csv}")
+
+    manifest = load_manifest(model_dir)
+    models = load_models(manifest, model_dir)
 
     X = build_matrix(frame[SEQ_COL], manifest)
     if verbose:
@@ -506,8 +524,14 @@ def main(argv=None) -> int:
                          "alone (the pre-ensemble behaviour)")
     a = ap.parse_args(argv)
 
-    run(a.input, a.output, model_dir=a.model_dir,
-        use_ensemble=not a.separate_only)
+    try:
+        run(a.input, a.output, model_dir=a.model_dir,
+            use_ensemble=not a.separate_only)
+    except BlankTemplateError as exc:
+        # the one input error that is a mistake rather than a bug: answer it with
+        # a sentence, not a traceback
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
