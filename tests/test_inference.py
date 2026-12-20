@@ -61,6 +61,10 @@ def _synthetic_train(n: int = 60, seed: int = 0) -> pd.DataFrame:
         guids.append(f"g{i:04d}")
 
     frame = pd.DataFrame({"sequence": seqs}, index=pd.Index(guids, name="guid"))
+    # cluster and active_mtubes let make_folds build a grouped, stratified split,
+    # so the fixtures exercise the real out-of-fold path for the head statistics
+    # and the calibration rather than their fallbacks
+    frame["cluster"] = rng.integers(0, max(n // 3, 2), size=n)
     gc = np.array([(s.count("G") + s.count("C")) / len(s) for s in seqs])
     # gc standardised then scaled wide, so every cell straddles zero: each has
     # both actives and inactives (needed by the common heads), predictions keep
@@ -71,6 +75,8 @@ def _synthetic_train(n: int = 60, seed: int = 0) -> pd.DataFrame:
         frame[f"log2_{cell}"] = 3.0 * gc_z + 0.3 * rng.normal(size=n) + (k - 1) * 0.5
     # informative missingness, as in the real table (88 rows without hepa)
     frame.loc[frame.index[:7], "log2_hepa"] = np.nan
+    for cell in CELL_TYPES:
+        frame[f"active_{cell}"] = (frame[f"log2_{cell}"] > 0).astype(float)
     return frame
 
 
@@ -100,6 +106,18 @@ def trained_separate(tmp_path_factory):
         pooled=False, common=False, verbose=False,
     )
     return {"df": df, "model_dir": model_dir, "manifest": manifest}
+
+
+def _without_calibration(manifest: dict) -> dict:
+    """A copy of the manifest with the shared-slope calibration switched off.
+
+    Used by tests that are about some OTHER component: the calibration has its
+    own tests, and leaving it on here would mean every expected value needed the
+    affine map applied by hand.
+    """
+    out = json.loads(json.dumps(manifest))
+    out["calibration"] = None
+    return out
 
 
 def _write_input(path: Path, df: pd.DataFrame, n: int | None = None) -> Path:
@@ -402,7 +420,8 @@ def test_prediction_is_the_average_of_both_components(trained, tmp_path):
     models = load_models(manifest, trained["model_dir"])
     X = build_matrix(read_input(src)["sequence"], manifest)
 
-    blended = inference.predict_log2(X, models, manifest, verbose=False)
+    plain = _without_calibration(manifest)
+    blended = inference.predict_log2(X, models, plain, verbose=False)
     alpha = manifest["ensemble"]["alpha"]
     shift = inference.common_component(X, models, manifest).to_numpy()
 
@@ -534,7 +553,8 @@ def test_common_component_is_identical_for_every_cell(trained, tmp_path):
     # one number per sequence, not one per (sequence, cell)
     assert shift.shape == (len(X),)
 
-    with_common = inference.predict_log2(X, models, manifest, verbose=False)
+    plain = _without_calibration(manifest)      # калібровка має власні тести
+    with_common = inference.predict_log2(X, models, plain, verbose=False)
     alpha = manifest["ensemble"]["alpha"]
     values = X.to_numpy(dtype=float)
     base = pd.DataFrame(index=X.index, dtype=float)
@@ -582,15 +602,20 @@ def test_w_zero_reproduces_the_previous_submission_bitwise(trained_w0, tmp_path)
         pooled = models["pooled"].predict(inference._pooled_matrix(X, cell, manifest))
         expected[cell] = alpha * sep + (1 - alpha) * pooled
 
-    got = inference.predict_log2(X, models, manifest, verbose=False)
+    got = inference.predict_log2(X, models, _without_calibration(manifest),
+                                 verbose=False)
     for cell in CELL_TYPES:
         np.testing.assert_array_equal(got[f"log2_{cell}"].to_numpy(), expected[cell])
 
+    # through run() the calibration IS applied, so the expected ratio carries it
+    cal = inference.apply_calibration(
+        pd.DataFrame(expected, index=X.index).rename(
+            columns={c: f"log2_{c}" for c in CELL_TYPES}), manifest)
     out = run(src, tmp_path / "out.csv", model_dir=trained_w0["model_dir"],
               verbose=False).set_index("guid")
     for cell in CELL_TYPES:
         np.testing.assert_array_equal(out[f"rel_{cell}"].to_numpy(),
-                                      np.exp2(expected[cell]))
+                                      np.exp2(cal[f"log2_{cell}"].to_numpy()))
 
 
 def test_head_column_order_is_checked_positionally(trained, tmp_path):
@@ -650,3 +675,145 @@ def test_train_final_rejects_a_negative_w_common():
     df = _synthetic_train(n=20)
     with pytest.raises(ValueError, match="w_common"):
         train_final(df, groups=["kmer"], ks=(1,), model_dir=None, w_common=-0.5)
+
+
+# --- shared-slope calibration -------------------------------------------------
+
+@pytest.fixture(scope="module")
+def trained_nocal(tmp_path_factory):
+    """Same models with the calibration disabled, for the s = 1 comparison."""
+    df = _synthetic_train()
+    model_dir = tmp_path_factory.mktemp("models_nocal")
+    manifest = train_final(
+        df, groups=["kmer"], ks=TINY_KS, model_dir=model_dir,
+        model_factory=make_gbm(max_iter=80, max_leaf_nodes=16, min_samples_leaf=2),
+        pooled_factory=make_gbm(max_iter=80, max_leaf_nodes=16, min_samples_leaf=2),
+        head_factory=make_gbm(max_iter=80, max_leaf_nodes=16, min_samples_leaf=2),
+        calibrate=False, verbose=False,
+    )
+    return {"df": df, "model_dir": model_dir, "manifest": manifest}
+
+
+def test_manifest_records_the_calibration(trained):
+    cal = trained["manifest"]["calibration"]
+    assert cal is not None
+    assert cal["slope"] > 0
+    assert set(cal["offsets"]) == set(CELL_TYPES)
+    assert cal["source"] == "oof"
+    for cell in CELL_TYPES:
+        d = cal["per_cell"][cell]
+        assert d["n_active"] > 0
+        assert d["r_hi_local"] > 0
+        # the whole point: the fitted map lowers RMSE on the actives
+        assert d["rmse_after"] < d["rmse_before"]
+    # the official constants are recorded alongside, never replaced
+    from src.metrics import R_HI, R_LO
+    assert cal["official_r_hi"] == dict(R_HI) and cal["r_lo"] == R_LO
+
+
+def test_identity_calibration_reproduces_the_uncalibrated_output(trained, tmp_path):
+    """s = 1, a_c = 0 must be a no-op, bit for bit. Insurance on the wiring."""
+    src = _write_input(tmp_path / "in.csv", trained["df"])
+    manifest = load_manifest(trained["model_dir"])
+    models = load_models(manifest, trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+
+    identity = json.loads(json.dumps(manifest))
+    identity["calibration"]["slope"] = 1.0
+    identity["calibration"]["offsets"] = {c: 0.0 for c in CELL_TYPES}
+
+    no_cal = json.loads(json.dumps(manifest))
+    no_cal["calibration"] = None
+
+    got = inference.predict_log2(X, models, identity, verbose=False)
+    want = inference.predict_log2(X, models, no_cal, verbose=False)
+    for cell in CELL_TYPES:
+        np.testing.assert_array_equal(got[f"log2_{cell}"].to_numpy(),
+                                      want[f"log2_{cell}"].to_numpy())
+
+
+def test_calibration_changes_predictions_but_not_the_ranking(trained, tmp_path):
+    from src.metrics import score
+
+    src = _write_input(tmp_path / "in.csv", trained["df"])
+    manifest = load_manifest(trained["model_dir"])
+    models = load_models(manifest, trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+
+    no_cal = json.loads(json.dumps(manifest))
+    no_cal["calibration"] = None
+    before = inference.predict_log2(X, models, no_cal, verbose=False)
+    after = inference.predict_log2(X, models, manifest, verbose=False)
+
+    assert not np.allclose(before.to_numpy(), after.to_numpy())
+    truth = trained["df"][[f"log2_{c}" for c in CELL_TYPES]]
+    s0, s1 = score(truth, before, verbose=False), score(truth, after, verbose=False)
+    assert s1["block1_accuracy"] == s0["block1_accuracy"]
+    assert s1["block2_rank"] == s0["block2_rank"]
+    assert s1["block4_discrimination"] == s0["block4_discrimination"]
+    assert s1["block4_pairs"] == s0["block4_pairs"]
+
+
+def test_separate_only_skips_the_calibration(trained, tmp_path):
+    src = _write_input(tmp_path / "in.csv", trained["df"])
+    manifest = load_manifest(trained["model_dir"])
+    models = load_models(manifest, trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+
+    only = inference.predict_log2(X, models, manifest, use_ensemble=False,
+                                  verbose=False)
+    for cell in CELL_TYPES:
+        np.testing.assert_allclose(
+            only[f"log2_{cell}"].to_numpy(),
+            models["separate"][cell].predict(X.to_numpy(dtype=float)))
+
+
+def test_no_calibration_training_leaves_the_manifest_clean(trained_nocal, tmp_path):
+    assert trained_nocal["manifest"]["calibration"] is None
+    src = _write_input(tmp_path / "in.csv", trained_nocal["df"], n=8)
+    out = run(src, tmp_path / "out.csv", model_dir=trained_nocal["model_dir"],
+              verbose=False)
+    assert list(out.columns) == SUBMISSION_COLS
+    assert (out[REL_COLS].to_numpy() > 0).all()
+
+
+@pytest.mark.parametrize("bad", [0.0, -0.5])
+def test_non_positive_slope_is_refused(trained, tmp_path, bad):
+    src = _write_input(tmp_path / "in.csv", trained["df"], n=4)
+    manifest = load_manifest(trained["model_dir"])
+    X = build_matrix(read_input(src)["sequence"], manifest)
+    broken = json.loads(json.dumps(manifest))
+    broken["calibration"]["slope"] = bad
+    with pytest.raises(ValueError, match="not.*positive"):
+        inference.apply_calibration(
+            pd.DataFrame({f"log2_{c}": [0.0] * len(X) for c in CELL_TYPES},
+                         index=X.index), broken)
+
+
+def test_fit_shared_slope_is_the_least_squares_solution():
+    """The closed form must match a brute-force search over s."""
+    from train_final import fit_shared_slope
+
+    rng = np.random.default_rng(0)
+    n = 300
+    idx = pd.Index([f"g{i:04d}" for i in range(n)], name="guid")
+    truth = pd.DataFrame({f"log2_{c}": rng.normal(1.0, 1.0, n) for c in CELL_TYPES},
+                         index=idx)
+    pred = pd.DataFrame({f"log2_{c}": 0.3 * truth[f"log2_{c}"] + rng.normal(0, 0.5, n)
+                         for c in CELL_TYPES}, index=idx)
+
+    s_hat, a_hat = fit_shared_slope(pred, truth)
+
+    def sse(s):
+        total = 0.0
+        for c in CELL_TYPES:
+            t = f"log2_{c}"
+            m = (truth[t] > 0).to_numpy()
+            x, y = pred.loc[m, t].to_numpy(), truth.loc[m, t].to_numpy()
+            a = y.mean() - s * x.mean()          # optimal offset for this s
+            total += float(((a + s * x - y) ** 2).sum())
+        return total
+
+    grid = np.linspace(max(s_hat - 0.5, 1e-6), s_hat + 0.5, 2001)
+    assert abs(grid[int(np.argmin([sse(g) for g in grid]))] - s_hat) < 1e-3
+    assert sse(s_hat) <= min(sse(g) for g in grid) + 1e-9

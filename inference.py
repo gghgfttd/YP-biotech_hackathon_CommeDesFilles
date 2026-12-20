@@ -2,7 +2,8 @@
 
     python inference.py --input benchmark.csv --output submission.csv
     python inference.py --input benchmark.csv --output submission.csv --model-dir models/
-    python inference.py --input b.csv --output s.csv --separate-only   # no ensemble
+    python inference.py --input b.csv --output s.csv --separate-only
+        # per-cell models alone: no ensemble, no shared component, no calibration
 
 Input: a CSV in the submission format WITHOUT predictions. Only `guid` and
 `sequence` are read; any other column is ignored, and neither the order nor the
@@ -18,7 +19,10 @@ on log2 of the submitted value. Two components predict log2 and are averaged on 
 + (1 - alpha) * pooled multi-task model, alpha = 0.5 -- and a shared cross-cell
 component, built from three heads trained on actives only, is then added
 IDENTICALLY to all three cell types, which leaves every difference y_c - y_c'
-untouched and block 4 of the leaflet invariant. The ratio is formed last. --separate-only falls back to the per-cell models alone. The last step is
+untouched and block 4 of the leaflet invariant. Last before the ratio comes a
+shared-slope calibration, y_c -> a_c + s*y_c with one positive s for all three
+cell types: that is the largest family of transforms that moves block 3 while
+leaving blocks 1, 2 and 4 bit for bit identical. The ratio is formed last. --separate-only falls back to the per-cell models alone. The last step is
 rel = 2 ** log2, and the result is checked before anything is written: a NaN, an
 infinity or a non-positive ratio stops the run instead of producing a file the
 scorer would reject.
@@ -307,6 +311,35 @@ def common_component(X: pd.DataFrame, models: dict, manifest: dict) -> pd.Series
                      index=X.index, dtype=float)
 
 
+def apply_calibration(log2: pd.DataFrame, manifest: dict) -> pd.DataFrame:
+    """y_c -> a_c + s * y_c, one shared slope s > 0 and a per-cell offset.
+
+    Applied AFTER the ensemble and the shared component and BEFORE the ratio,
+    because it was fitted on log2 and that is the scale block 3 is scored on.
+
+    Blocks 1 and 2 rank within a cell, and a positive affine map is increasing,
+    so their ranking is untouched. Block 4 ranks y_c - y_c', which maps to
+    s*(y_c - y_c') + (a_c - a_c') -- again positive affine, again the same
+    ranking. Only block 3, which reads absolute magnitude, can move.
+    """
+    cal = manifest["calibration"]
+    slope = float(cal["slope"])
+    if not np.isfinite(slope) or slope <= 0:
+        raise ValueError(
+            f"calibration slope in {MANIFEST_NAME} is {slope}, which is not "
+            "positive; a non-positive slope would reverse the ranking. Re-run "
+            "train_final.py, or pass --separate-only."
+        )
+
+    out = log2.copy()
+    for cell in CELL_TYPES:
+        offset = float(cal["offsets"][cell])
+        if not np.isfinite(offset):
+            raise ValueError(f"calibration offset for {cell} is {offset}")
+        out[f"log2_{cell}"] = offset + slope * log2[f"log2_{cell}"]
+    return out
+
+
 def predict_log2(X: pd.DataFrame, models: dict, manifest: dict,
                  use_ensemble: bool = True, verbose: bool = True) -> pd.DataFrame:
     """Predict log2 activity per cell type, averaging the two components.
@@ -356,6 +389,15 @@ def predict_log2(X: pd.DataFrame, models: dict, manifest: dict,
                   f"shift in [{shift.min():+.3f}, {shift.max():+.3f}]")
     elif verbose and head and not use_ensemble:
         print("common component skipped (--separate-only)")
+
+    cal = manifest.get("calibration")
+    if cal and use_ensemble:
+        out = apply_calibration(out, manifest)
+        if verbose:
+            print(f"calibration: s = {cal['slope']:.4f}, offsets "
+                  f"{ {c: round(float(cal['offsets'][c]), 3) for c in CELL_TYPES} }")
+    elif verbose and cal and not use_ensemble:
+        print("calibration skipped (--separate-only)")
 
     if not np.isfinite(out.to_numpy(dtype=float)).all():
         bad = int((~np.isfinite(out.to_numpy(dtype=float))).sum())
@@ -459,9 +501,9 @@ def main(argv=None) -> int:
     ap.add_argument("--model-dir", type=Path, default=MODEL_DIR,
                     help="directory holding manifest.json and the weights (default: models/)")
     ap.add_argument("--separate-only", action="store_true",
-                    help="ignore the pooled model and the common heads, and "
-                         "predict from the three per-cell models alone "
-                         "(the pre-ensemble behaviour)")
+                    help="ignore the pooled model, the common heads and the "
+                         "calibration, and predict from the three per-cell models "
+                         "alone (the pre-ensemble behaviour)")
     a = ap.parse_args(argv)
 
     run(a.input, a.output, model_dir=a.model_dir,

@@ -20,6 +20,7 @@ Usage:
     python train_final.py --separate-only       # fallback: per-cell models only
     python train_final.py --no-common           # ensemble without the shared head
     python train_final.py --alpha 0.4 --w-common 0.3
+    python train_final.py --no-calibration      # ensemble without block-3 calibration
     python train_final.py --cells hepa --model-dir models_hepa/   # bonus specialist
 """
 
@@ -40,6 +41,7 @@ import pandas as pd
 from src.config import ACTIVITY_THRESHOLD, CELL_TYPES, PROJECT_ROOT, TRAIN_TSV
 from src.cv import check_feature_frame, cross_validate, load_train, make_folds
 from src.features import build_features
+from src.metrics import R_HI, R_LO
 from src.models import make_gbm
 from src.pooled import CELL_COLS, build_long
 
@@ -111,6 +113,7 @@ def train_final(df: pd.DataFrame,
                 head_factory=None,
                 w_common: float = DEFAULT_W_COMMON,
                 common: bool = True,
+                calibrate: bool = True,
                 cells=None,
                 verbose: bool = True) -> dict:
     """Fit one model per cell type on all measured rows and write models/.
@@ -146,9 +149,11 @@ def train_final(df: pd.DataFrame,
                          f"{list(CELL_TYPES)}")
     specialist = len(cells_to_train) < len(CELL_TYPES)
     if specialist:
-        # both extra components describe relations BETWEEN cell types, so
-        # neither is meaningful when only one of them is being modelled
-        pooled, common = False, False
+        # all three describe relations BETWEEN cell types, so none is meaningful
+        # when only one of them is being modelled: the pooled model and the
+        # shared component by construction, and the calibration because its
+        # whole point is one slope shared ACROSS cell types
+        pooled, common, calibrate = False, False, False
         if verbose:
             print(f"specialist run: {cells_to_train} only; pooled model and "
                   "common component are not applicable and are skipped")
@@ -266,6 +271,21 @@ def train_final(df: pd.DataFrame,
             why = "w_common = 0"
         print(f"  common head SKIPPED ({why})")
 
+    calibration = None
+    if calibrate:
+        calibration = _fit_calibration(
+            X, df, model_factory, pooled_factory, alpha, common_head, w_common,
+            model_dir, verbose=verbose)
+        if calibration is not None:
+            t_fit_total += calibration["seconds"]
+    elif verbose:
+        why = "not applicable to a specialist" if specialist else "--no-calibration"
+        print(f"  calibration SKIPPED ({why})")
+
+    # the head OOF frame was only needed to fit the calibration
+    if common_head is not None:
+        common_head.pop("_head_oof", None)
+
     manifest = {
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "train_rows": int(len(df)),
@@ -279,6 +299,7 @@ def train_final(df: pd.DataFrame,
         "specialist": specialist,
         "ensemble": ensemble,
         "common_head": common_head,
+        "calibration": calibration,
         "versions": _versions(),
     }
     (model_dir / MANIFEST_NAME).write_text(
@@ -292,8 +313,23 @@ def train_final(df: pd.DataFrame,
     return manifest
 
 
+def _folds_for(df: pd.DataFrame, model_dir: Path) -> pd.DataFrame:
+    """Fold assignment for `df`, preferring the project's committed split.
+
+    For the real training table data/processed/folds.csv IS the canonical split
+    every experiment in the journal used, so the statistics and the calibration
+    are fitted on exactly the folds their numbers were measured on. Any other
+    table (a subset, a synthetic one in the tests) is not covered by that file,
+    so a fresh split is written next to the weights instead.
+    """
+    try:
+        return make_folds(df)
+    except Exception:
+        return make_folds(df, folds_csv=Path(model_dir) / "_folds.csv", force=True)
+
+
 def _head_stats(X: pd.DataFrame, df: pd.DataFrame, head_factory,
-                verbose: bool = True) -> tuple[dict, str]:
+                model_dir: Path, verbose: bool = True) -> tuple[dict, str, pd.DataFrame | None]:
     """Mean and sd of each head's predictions, for standardising on new data.
 
     These have to be FIXED numbers stored here, not recomputed per input file:
@@ -310,7 +346,7 @@ def _head_stats(X: pd.DataFrame, df: pd.DataFrame, head_factory,
     which was used.
     """
     try:
-        folded = make_folds(df)
+        folded = _folds_for(df, model_dir)
         oof = cross_validate(
             head_factory, X, folded, verbose=False,
             row_mask={t: (folded[t] > ACTIVITY_THRESHOLD).fillna(False) for t in
@@ -318,7 +354,9 @@ def _head_stats(X: pd.DataFrame, df: pd.DataFrame, head_factory,
         )
         stats = {c: {"mean": float(oof[f"log2_{c}"].mean()),
                      "sd": float(oof[f"log2_{c}"].std())} for c in CELL_TYPES}
-        return stats, "oof"
+        # the OOF frame is handed back so the calibration step can reuse it
+        # instead of repeating the same cross-validation
+        return stats, "oof", oof
     except Exception as exc:                       # no cluster column, too few rows, ...
         if verbose:
             print(f"    out-of-fold statistics unavailable ({type(exc).__name__}: "
@@ -337,7 +375,7 @@ def _head_stats(X: pd.DataFrame, df: pd.DataFrame, head_factory,
             model.fit(values[rows], df[target].to_numpy(dtype=float)[rows])
             pred = model.predict(values)
             stats[cell] = {"mean": float(np.mean(pred)), "sd": float(np.std(pred, ddof=1))}
-        return stats, "insample"
+        return stats, "insample", None
 
 
 def _train_common_heads(X: pd.DataFrame, df: pd.DataFrame, model_dir: Path,
@@ -352,7 +390,8 @@ def _train_common_heads(X: pd.DataFrame, df: pd.DataFrame, model_dir: Path,
     """
     t0 = time.perf_counter()
     values = X.to_numpy(dtype=float)
-    stats, source = _head_stats(X, df, head_factory, verbose=verbose)
+    stats, source, head_oof = _head_stats(X, df, head_factory, model_dir,
+                                          verbose=verbose)
 
     n_actives = {}
     for cell in CELL_TYPES:
@@ -395,6 +434,146 @@ def _train_common_heads(X: pd.DataFrame, df: pd.DataFrame, model_dir: Path,
         "mean_sd": mean_sd,
         "n_actives_trained": n_actives,
         "seconds": round(seconds, 1),
+        "_head_oof": head_oof,          # stripped before the manifest is written
+    }
+
+
+def common_shift(head_oof: pd.DataFrame, stats: dict, w: float) -> pd.Series:
+    """The shared cross-cell term, from head predictions and the stored stats."""
+    z = [(head_oof[f"log2_{c}"] - stats[c]["mean"]) / stats[c]["sd"] for c in CELL_TYPES]
+    common = pd.concat(z, axis=1).mean(axis=1, skipna=True)
+    mean_sd = float(np.mean([stats[c]["sd"] for c in CELL_TYPES]))
+    return float(w) * mean_sd * common
+
+
+def fit_shared_slope(pred: pd.DataFrame, df: pd.DataFrame) -> tuple[float, dict]:
+    """One shared slope s and a per-cell offset a_c, in closed form.
+
+        min over s, a_c of  sum_c sum_{i in A_c} (a_c + s * yhat_ic - y_ic)^2
+
+    For a fixed s the best offset is a_c = mean(y) - s * mean(yhat) on that
+    cell's actives; substituting leaves a one-dimensional quadratic whose
+    solution is the within-cell covariance pooled over the three cell types,
+    divided by the within-cell variance. No optimiser, no starting point, no
+    convergence to check.
+
+    Why ONE slope rather than one per cell: y_c - y_c' maps to
+    s*(y_c - y_c') + (a_c - a_c'), a positive affine function, so Spearman --
+    and therefore block 4 -- cannot move. A per-cell slope breaks exactly that
+    (measured: block 4 16.2 -> 12.8), and five per-fold maps break it too
+    (measured: -0.72 overall). 10_calibration.ipynb has both measurements.
+
+    Actives are the leaflet's: measured log2 > 0, never the active_* column.
+    """
+    num = den = 0.0
+    means = {}
+    for cell in CELL_TYPES:
+        target = f"log2_{cell}"
+        rows = (df[target] > ACTIVITY_THRESHOLD).fillna(False).to_numpy()
+        if rows.sum() < 2:
+            raise ValueError(f"fewer than two active rows for {cell}; "
+                             "calibration cannot be fitted")
+        x = pred.loc[rows, target].to_numpy(dtype=float)
+        y = df.loc[rows, target].to_numpy(dtype=float)
+        means[cell] = (float(x.mean()), float(y.mean()), int(rows.sum()))
+        num += float(((x - x.mean()) * (y - y.mean())).sum())
+        den += float(((x - x.mean()) ** 2).sum())
+
+    if den <= 0:
+        raise ValueError("no variance in the predictions on actives")
+    slope = num / den
+    if slope <= 0:
+        raise ValueError(
+            f"fitted slope is {slope:.4f}, not positive; a non-positive slope "
+            "would reverse the ranking and is refused. Pass --no-calibration."
+        )
+    offsets = {c: means[c][1] - slope * means[c][0] for c in CELL_TYPES}
+    return float(slope), offsets
+
+
+def r_hi_local(df: pd.DataFrame, cell: str) -> float:
+    """RMSE of the constant predictor (mean log2 of the actives) on those actives.
+
+    DIAGNOSTIC ONLY, recorded for reference. The official R_hi in src/metrics.py
+    is computed on the benchmark's actives, which are narrower than ours, and is
+    the one the organisers score with. Both are kept so a reader can see why the
+    journal shows block 3 = 0 even where the calibration clearly helped.
+    """
+    y = df.loc[(df[f"log2_{cell}"] > ACTIVITY_THRESHOLD).fillna(False),
+               f"log2_{cell}"].to_numpy(dtype=float)
+    return float(np.sqrt(np.mean((y - y.mean()) ** 2)))
+
+
+def _fit_calibration(X: pd.DataFrame, df: pd.DataFrame, model_factory,
+                     pooled_factory, alpha: float,
+                     common_head: dict | None, w_common: float,
+                     model_dir: Path, verbose: bool = True) -> dict | None:
+    """Fit (s, a_c) on an out-of-fold reconstruction of the final predictor.
+
+    The map must be fitted on predictions for sequences the models have NOT
+    seen, otherwise the slope is estimated against over-fitted spread and comes
+    out too small. That means cross-validating every component of the submission
+    -- per-cell, pooled and (reusing the heads' OOF) the shared component -- so
+    this step is the expensive one, about five minutes.
+    """
+    from src.pooled import build_long, cross_validate_long
+
+    t0 = time.perf_counter()
+    try:
+        folded = _folds_for(df, model_dir)
+        per_cell_oof = cross_validate(model_factory, X, folded, verbose=False)
+        X_long, meta = build_long(X, folded)
+        pooled_oof = cross_validate_long(pooled_factory, X_long, meta, folded.index,
+                                         verbose=False)
+        base = alpha * per_cell_oof + (1.0 - alpha) * pooled_oof
+        if common_head is not None and common_head.get("_head_oof") is not None:
+            base = base.add(
+                common_shift(common_head["_head_oof"], common_head["stats"], w_common),
+                axis=0)
+    except Exception as exc:
+        if verbose:
+            print(f"    calibration SKIPPED: out-of-fold base unavailable "
+                  f"({type(exc).__name__}: {exc})")
+        return None
+
+    slope, offsets = fit_shared_slope(base, df)
+    seconds = time.perf_counter() - t0
+
+    detail = {}
+    for cell in CELL_TYPES:
+        target = f"log2_{cell}"
+        rows = (df[target] > ACTIVITY_THRESHOLD).fillna(False).to_numpy()
+        y = df.loc[rows, target].to_numpy(dtype=float)
+        before = base.loc[rows, target].to_numpy(dtype=float)
+        after = offsets[cell] + slope * before
+        detail[cell] = {
+            "n_active": int(rows.sum()),
+            "rmse_before": float(np.sqrt(np.mean((before - y) ** 2))),
+            "rmse_after": float(np.sqrt(np.mean((after - y) ** 2))),
+            "r_hi_local": r_hi_local(df, cell),
+        }
+
+    if verbose:
+        print(f"  calibration: s = {slope:.4f}, offsets "
+              f"{ {c: round(offsets[c], 3) for c in CELL_TYPES} }  ({seconds:.1f}s)")
+        for cell in CELL_TYPES:
+            d = detail[cell]
+            print(f"    {cell:7} RMSE on actives {d['rmse_before']:6.3f} -> "
+                  f"{d['rmse_after']:6.3f}   (R_hi_local {d['r_hi_local']:.3f}, "
+                  f"official R_hi {R_HI[cell]:.3f})")
+
+    return {
+        "slope": slope,
+        "offsets": offsets,
+        "note": ("y_c -> a_c + s * y_c with ONE shared s > 0, applied after the "
+                 "ensemble and the common component and before the ratio. Blocks "
+                 "1, 2 and 4 are rank based and a positive affine map leaves them "
+                 "bit for bit unchanged; only block 3 moves."),
+        "source": "oof",
+        "per_cell": detail,
+        "official_r_hi": dict(R_HI),
+        "r_lo": R_LO,
+        "seconds": round(seconds, 1),
     }
 
 
@@ -416,6 +595,8 @@ def main(argv=None) -> int:
                          f"(default: {DEFAULT_W_COMMON}; 0 disables it)")
     ap.add_argument("--no-common", action="store_true",
                     help="skip the three heads and the shared component")
+    ap.add_argument("--no-calibration", action="store_true",
+                    help="skip the shared-slope calibration of block 3")
     ap.add_argument("--cells", nargs="+", default=None, choices=list(CELL_TYPES),
                     help="bonus task: train a specialist on these cell types only "
                          "(default: all three, the main submission)")
@@ -431,6 +612,7 @@ def main(argv=None) -> int:
                 alpha=a.alpha, pooled=not a.separate_only,
                 w_common=a.w_common,
                 common=not (a.separate_only or a.no_common),
+                calibrate=not (a.separate_only or a.no_calibration),
                 cells=a.cells)
     return 0
 
