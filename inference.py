@@ -87,8 +87,10 @@ def load_models(manifest: dict, model_dir: Path | None = None) -> dict:
     missing = [c for c in CELL_TYPES if c not in manifest["cells"]]
     if missing:
         raise ValueError(
-            f"manifest covers {sorted(manifest['cells'])} but the submission needs "
-            f"all of {CELL_TYPES}; missing: {missing}"
+            f"manifest covers {sorted(manifest['cells'])} but the main submission "
+            f"needs all of {CELL_TYPES}; missing: {missing}. A model directory "
+            "holding fewer cell types is a bonus-task specialist -- predict with "
+            "inference_bonus.py instead."
         )
 
     models = {"separate": {}, "pooled": None, "heads": None}

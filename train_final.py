@@ -20,6 +20,7 @@ Usage:
     python train_final.py --separate-only       # fallback: per-cell models only
     python train_final.py --no-common           # ensemble without the shared head
     python train_final.py --alpha 0.4 --w-common 0.3
+    python train_final.py --cells hepa --model-dir models_hepa/   # bonus specialist
 """
 
 from __future__ import annotations
@@ -110,6 +111,7 @@ def train_final(df: pd.DataFrame,
                 head_factory=None,
                 w_common: float = DEFAULT_W_COMMON,
                 common: bool = True,
+                cells=None,
                 verbose: bool = True) -> dict:
     """Fit one model per cell type on all measured rows and write models/.
 
@@ -130,6 +132,26 @@ def train_final(df: pd.DataFrame,
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
     if w_common < 0.0:
         raise ValueError(f"w_common must be non-negative, got {w_common}")
+
+    # `cells` serves the bonus task: a specialist fitted on ONE organiser-named
+    # cell type. The main submission trains all three and leaves this None.
+    cells_to_train = list(cells) if cells is not None else list(CELL_TYPES)
+    unknown = [c for c in cells_to_train if c not in CELL_TYPES]
+    if unknown:
+        raise ValueError(
+            f"unknown cell type(s) {unknown}; the known types are {list(CELL_TYPES)}"
+        )
+    if not cells_to_train:
+        raise ValueError("no cell types requested; pass at least one of "
+                         f"{list(CELL_TYPES)}")
+    specialist = len(cells_to_train) < len(CELL_TYPES)
+    if specialist:
+        # both extra components describe relations BETWEEN cell types, so
+        # neither is meaningful when only one of them is being modelled
+        pooled, common = False, False
+        if verbose:
+            print(f"specialist run: {cells_to_train} only; pooled model and "
+                  "common component are not applicable and are skipped")
     model_dir = Path(model_dir) if model_dir is not None else MODEL_DIR
     model_dir.mkdir(parents=True, exist_ok=True)
     groups, ks = list(groups), list(ks)
@@ -159,7 +181,7 @@ def train_final(df: pd.DataFrame,
 
     cells: dict[str, dict] = {}
     t_fit_total = 0.0
-    for cell in CELL_TYPES:
+    for cell in cells_to_train:
         target = f"log2_{cell}"
         y = df[target]
         # measured rows only -- a missing measurement is dropped, never imputed
@@ -225,8 +247,10 @@ def train_final(df: pd.DataFrame,
             print(f"  ensemble: alpha = {alpha} "
                   f"(per-cell {alpha:.2f} / pooled {1 - alpha:.2f})")
     elif verbose:
-        print("  pooled model SKIPPED (--separate-only): "
-              "inference will use the three per-cell models alone")
+        why = ("not applicable to a specialist" if specialist
+               else "--separate-only")
+        print(f"  pooled model SKIPPED ({why}): "
+              "inference will use the per-cell models alone")
 
     common_head = None
     if common and w_common > 0.0:
@@ -234,7 +258,12 @@ def train_final(df: pd.DataFrame,
             X, df, model_dir, head_factory, w_common, verbose=verbose)
         t_fit_total += common_head["seconds"]
     elif verbose:
-        why = "--no-common" if not common else "w_common = 0"
+        if specialist:
+            why = "not applicable to a specialist"
+        elif not common:
+            why = "--no-common"
+        else:
+            why = "w_common = 0"
         print(f"  common head SKIPPED ({why})")
 
     manifest = {
@@ -247,6 +276,7 @@ def train_final(df: pd.DataFrame,
         "feature_columns": list(X.columns),
         "model": {"name": model_name, "params": model_params},
         "cells": cells,
+        "specialist": specialist,
         "ensemble": ensemble,
         "common_head": common_head,
         "versions": _versions(),
@@ -386,6 +416,9 @@ def main(argv=None) -> int:
                          f"(default: {DEFAULT_W_COMMON}; 0 disables it)")
     ap.add_argument("--no-common", action="store_true",
                     help="skip the three heads and the shared component")
+    ap.add_argument("--cells", nargs="+", default=None, choices=list(CELL_TYPES),
+                    help="bonus task: train a specialist on these cell types only "
+                         "(default: all three, the main submission)")
     ap.add_argument("--separate-only", action="store_true",
                     help="train only the three per-cell models: no pooled model "
                          "and no common heads; the fallback if anything goes "
@@ -397,7 +430,8 @@ def main(argv=None) -> int:
     train_final(df, groups=a.groups, ks=a.ks, model_dir=a.model_dir,
                 alpha=a.alpha, pooled=not a.separate_only,
                 w_common=a.w_common,
-                common=not (a.separate_only or a.no_common))
+                common=not (a.separate_only or a.no_common),
+                cells=a.cells)
     return 0
 
 
