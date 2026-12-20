@@ -1,0 +1,27 @@
+# Pip mirror of the `pip:` section of environment.yml, pinned to exactly what is
+# installed in .venv/ (Python 3.13.2). Keep the two files in step: if you change
+# a version here, change it there too.
+#
+#   python -m venv .venv
+#   .venv/Scripts/python -m pip install -r requirements.txt     # Windows
+#   .venv/bin/python -m pip install -r requirements.txt         # macOS / Linux
+
+# core analysis stack -- required by src/ and the notebooks
+numpy==2.5.5
+pandas==3.1.2
+scipy==1.18.1            # spearmanr, mannwhitneyu
+matplotlib==3.11.2
+scikit-learn==1.10.0     # StratifiedGroupKFold, average_precision_score
+
+# tests
+pytest==9.2.0
+
+# data/features/*.parquet
+pyarrow==26.0.1
+
+# src/feat_struct.py -- the `struct` feature group. Without it `import RNA`
+# fails and the four structural tests in tests/test_features.py are skipped.
+ViennaRNA==2.8.0
+
+# notebook runtime (pulls in jupyter-server, ipykernel, nbformat, nbclient)
+notebook==7.7.0
