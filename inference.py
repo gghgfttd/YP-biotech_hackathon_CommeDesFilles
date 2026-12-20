@@ -2,7 +2,6 @@
 
     python inference.py --input benchmark.csv --output submission.csv
     python inference.py --input benchmark.csv --output submission.csv --model-dir models/
-    python inference.py --input b.csv --output s.csv --separate-only   # no ensemble
 
 Input: a CSV in the submission format WITHOUT predictions. Only `guid` and
 `sequence` are read; any other column is ignored, and neither the order nor the
@@ -14,9 +13,7 @@ guid, sequence, rel_mtubes, rel_tcell, rel_hepa.
 
 The leaflet asks for activities RELATIVE to the reference element -- ratios,
 not logarithms -- finite and strictly positive, because every block is scored
-on log2 of the submitted value. Two components predict log2 and are averaged on log2 -- alpha * per-cell model
-+ (1 - alpha) * pooled multi-task model, alpha = 0.5 -- before the ratio is
-formed. --separate-only falls back to the per-cell models alone. The last step is
+on log2 of the submitted value. The models predict log2, so the last step is
 rel = 2 ** log2, and the result is checked before anything is written: a NaN, an
 infinity or a non-positive ratio stops the run instead of producing a file the
 scorer would reject.
@@ -47,6 +44,21 @@ MANIFEST_NAME = "manifest.json"
 
 #: the submission's column order, from the leaflet
 SUBMISSION_COLS = [ID_COL, SEQ_COL] + [f"rel_{c}" for c in CELL_TYPES]
+
+
+def submission_cols(cells) -> list[str]:
+    """Submission columns for the cell types a manifest actually covers.
+
+    The main task trains all three, so this is the leaflet's column list. The
+    bonus task trains ONE organiser-named cell, and there is no honest value to
+    put in the other two columns -- an untrained cell would have to be filled
+    with a guess, and the scorer reads every column it is given. So a specialist
+    writes only its own `rel_` column. Confirm the expected bonus layout with the
+    organisers; if they want all three columns, that is a question about what the
+    other two should contain, not something this script can decide.
+    """
+    ordered = [c for c in CELL_TYPES if c in set(cells)]
+    return [ID_COL, SEQ_COL] + [f"rel_{c}" for c in ordered]
 
 #: how many offending values an error message lists before it truncates
 MAX_EXAMPLES = 5
@@ -82,33 +94,27 @@ def load_models(manifest: dict, model_dir: Path | None = None) -> dict:
     """Load one fitted model per cell type, as named by the manifest."""
     model_dir = Path(model_dir) if model_dir is not None else MODEL_DIR
 
-    missing = [c for c in CELL_TYPES if c not in manifest["cells"]]
-    if missing:
+    covered = [c for c in CELL_TYPES if c in manifest["cells"]]
+    unknown = [c for c in manifest["cells"] if c not in CELL_TYPES]
+    if unknown:
         raise ValueError(
-            f"manifest covers {sorted(manifest['cells'])} but the submission needs "
-            f"all of {CELL_TYPES}; missing: {missing}"
+            f"manifest names cell type(s) {unknown} that are not in {list(CELL_TYPES)}"
+        )
+    if not covered:
+        raise ValueError(
+            f"manifest covers no known cell type; it lists {sorted(manifest['cells'])} "
+            f"and the known types are {list(CELL_TYPES)}"
         )
 
-    models = {"separate": {}, "pooled": None}
-    for cell in CELL_TYPES:
+    models = {}
+    for cell in covered:
         path = model_dir / manifest["cells"][cell]["model_file"]
         if not path.exists():
             raise FileNotFoundError(
                 f"{path} is named in {MANIFEST_NAME} but does not exist -- "
                 "re-run train_final.py to rebuild the model directory."
             )
-        models["separate"][cell] = joblib.load(path)
-
-    ens = manifest.get("ensemble")
-    if ens:
-        path = model_dir / ens["pooled_model_file"]
-        if not path.exists():
-            raise FileNotFoundError(
-                f"{path} is named as the ensemble's pooled model in {MANIFEST_NAME} "
-                "but does not exist -- re-run train_final.py, or pass "
-                "--separate-only to predict from the per-cell models alone."
-            )
-        models["pooled"] = joblib.load(path)
+        models[cell] = joblib.load(path)
     return models
 
 
@@ -226,82 +232,19 @@ def _describe_column_mismatch(expected: list[str], got: list[str], cfg: dict) ->
 
 # --- prediction --------------------------------------------------------------
 
-def _pooled_matrix(X: pd.DataFrame, cell: str, manifest: dict) -> np.ndarray:
-    """The wide features plus the one-hot cell columns, in the trained order."""
-    ens = manifest["ensemble"]
-    cell_cols = list(ens["cell_columns"])
-    block = X.copy()
-    for col in cell_cols:
-        block[col] = 1.0 if col == f"cell_{cell}" else 0.0
+def predict_rel(X: pd.DataFrame, models: dict) -> pd.DataFrame:
+    """Predict log2 activity per cell type and convert to the submitted ratios.
 
-    expected = list(ens["pooled_feature_columns"])
-    got = list(block.columns)
-    if got != expected:
-        raise ValueError(
-            "pooled feature columns do not match models/manifest.json: the pooled "
-            f"model was fitted on {len(expected)} column(s), this run built "
-            f"{len(got)}. Re-run train_final.py."
-        )
-    return block.to_numpy(dtype=float)
-
-
-def predict_log2(X: pd.DataFrame, models: dict, manifest: dict,
-                 use_ensemble: bool = True, verbose: bool = True) -> pd.DataFrame:
-    """Predict log2 activity per cell type, averaging the two components.
-
-        final = alpha * per-cell model + (1 - alpha) * pooled model
-
-    The two are averaged HERE, on log2, before the ratio is formed. Averaging
-    after exponentiating would be a different (geometric vs arithmetic) mean and
-    would not be the combination that was measured in 06_pooled.ipynb.
-
-    With use_ensemble=False, or a manifest holding no pooled model, only the
-    per-cell models are used -- the original behaviour, unchanged.
+    rel = 2 ** log2. The transform is monotone, so it changes nothing the
+    leaflet's rank-based blocks measure; it is what block 3 and the "ratios, not
+    logarithms" rule require.
     """
     values = X.to_numpy(dtype=float)
-    ens = manifest.get("ensemble")
-    blend = bool(ens) and models.get("pooled") is not None and use_ensemble
-    alpha = float(ens["alpha"]) if blend else 1.0
-
-    if verbose:
-        if blend:
-            print(f"ensemble: alpha = {alpha} "
-                  f"(per-cell {alpha:.2f} / pooled {1 - alpha:.2f})")
-        elif ens and not use_ensemble:
-            print("per-cell models only (--separate-only); the pooled model is "
-                  "present but not used")
-        else:
-            print("per-cell models only (no pooled model in the manifest)")
-
-    out = pd.DataFrame(index=X.index, dtype=float)
-    for cell in CELL_TYPES:
-        log2 = np.asarray(models["separate"][cell].predict(values), dtype=float)
-        if blend:
-            pooled = np.asarray(
-                models["pooled"].predict(_pooled_matrix(X, cell, manifest)), dtype=float
-            )
-            log2 = alpha * log2 + (1.0 - alpha) * pooled
-        out[f"log2_{cell}"] = log2
+    out = pd.DataFrame(index=X.index)
+    for cell in [c for c in CELL_TYPES if c in models]:
+        log2 = np.asarray(models[cell].predict(values), dtype=float)
+        out[f"rel_{cell}"] = np.exp2(log2)
     return out
-
-
-def to_rel(log2: pd.DataFrame) -> pd.DataFrame:
-    """rel = 2 ** log2.
-
-    Monotone, so it changes nothing the leaflet's rank-based blocks measure; it
-    is what block 3 and the "ratios, not logarithms" rule require.
-    """
-    out = pd.DataFrame(index=log2.index)
-    for cell in CELL_TYPES:
-        out[f"rel_{cell}"] = np.exp2(log2[f"log2_{cell}"].to_numpy(dtype=float))
-    return out
-
-
-def predict_rel(X: pd.DataFrame, models: dict, manifest: dict | None = None,
-                use_ensemble: bool = True, verbose: bool = False) -> pd.DataFrame:
-    """log2 prediction (ensembled when available) converted to submitted ratios."""
-    manifest = manifest if manifest is not None else {}
-    return to_rel(predict_log2(X, models, manifest, use_ensemble, verbose))
 
 
 def validate_predictions(rel: pd.DataFrame) -> None:
@@ -334,8 +277,7 @@ def validate_predictions(rel: pd.DataFrame) -> None:
 # --- the run -----------------------------------------------------------------
 
 def run(input_csv: Path, output_csv: Path,
-        model_dir: Path | None = None, use_ensemble: bool = True,
-        verbose: bool = True) -> pd.DataFrame:
+        model_dir: Path | None = None, verbose: bool = True) -> pd.DataFrame:
     """Read, predict, validate, write. Returns the submission frame."""
     manifest = load_manifest(model_dir)
     models = load_models(manifest, model_dir)
@@ -350,11 +292,11 @@ def run(input_csv: Path, output_csv: Path,
               f"(groups={manifest['feature_config']['groups']}, "
               f"ks={manifest['feature_config']['ks']})")
 
-    rel = predict_rel(X, models, manifest, use_ensemble=use_ensemble,
-                      verbose=verbose)
+    rel = predict_rel(X, models)
     validate_predictions(rel)
 
-    submission = frame.join(rel).reset_index()[SUBMISSION_COLS]
+    cols = submission_cols(models)
+    submission = frame.join(rel).reset_index()[cols]
 
     output_csv = Path(output_csv)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -362,10 +304,13 @@ def run(input_csv: Path, output_csv: Path,
 
     if verbose:
         print(f"wrote {output_csv} ({len(submission)} rows)")
-        desc = submission[[f"rel_{c}" for c in CELL_TYPES]].describe().loc[
-            ["min", "50%", "max"]
-        ]
-        print(desc.to_string())
+        rel_cols = [c for c in cols if c.startswith("rel_")]
+        if len(rel_cols) < len(CELL_TYPES):
+            trained = ", ".join(sorted(models))
+            print(f"specialist submission: {trained} only "
+                  f"({len(CELL_TYPES) - len(rel_cols)} cell type(s) not trained, "
+                  "their columns are not written)")
+        print(submission[rel_cols].describe().loc[["min", "50%", "max"]].to_string())
     return submission
 
 
@@ -377,13 +322,9 @@ def main(argv=None) -> int:
                     help="where to write the full submission CSV")
     ap.add_argument("--model-dir", type=Path, default=MODEL_DIR,
                     help="directory holding manifest.json and the weights (default: models/)")
-    ap.add_argument("--separate-only", action="store_true",
-                    help="ignore the pooled model and predict from the three "
-                         "per-cell models alone (the pre-ensemble behaviour)")
     a = ap.parse_args(argv)
 
-    run(a.input, a.output, model_dir=a.model_dir,
-        use_ensemble=not a.separate_only)
+    run(a.input, a.output, model_dir=a.model_dir)
     return 0
 
 
